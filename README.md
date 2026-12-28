@@ -22,7 +22,7 @@
 ssh root@YOUR_SERVER_IP
 
 # 运行一键脚本
-curl -fsSL https://raw.githubusercontent.com/llx1233/v2bx-caddy-enhanced/main/v2bx_caddy_install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/llx1233/v2bx-caddy-enhanced/master/v2bx_caddy_install.sh | bash
 ```
 
 或克隆后执行：
