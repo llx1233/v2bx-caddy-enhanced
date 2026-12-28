@@ -1,7 +1,7 @@
 #!/bin/bash
 # ============================================================
-# V2bX 伪装站 (Caddy Reverse Proxy) 一键部署模块 v1.1
-# 修复：管道/非交互模式下的 read 对齐问题
+# V2bX 伪装站 (Caddy Reverse Proxy) 一键部署模块 v1.2
+# 修复：所有read从/dev/tty读取，兼容管道/stdin重定向环境
 # ============================================================
 
 red='\033[0;31m'
@@ -14,19 +14,15 @@ CADDY_VERSION="v2.10.0"
 FALLBACK_TITLE="Network Service"
 FALLBACK_DESC="This endpoint is currently under maintenance. Please try again later."
 
-# Helper: safe read that works in both interactive and piped modes
-safe_read() {
-    local prompt="$1" var_name="$2" default="${3:-}"
-    # In pipe mode, echo the prompt to stderr so user sees it, read from stdin
-    if [ ! -t 0 ]; then
-        # Non-interactive: just consume one line silently
-        read -r "$var_name" || true
-        [ -z "$$var_name" ] && eval "$var_name='$default'"
+# ---- 安全read封装（兼容/dev/tty + stdin）----
+_caddy_safe_read() {
+    local prompt="$1" var_name="$2" default="${3:-}" input
+    if [ -e /dev/tty ]; then
+        read -rp "$prompt" input </dev/tty 2>/dev/null || true
     else
-        # Interactive: show prompt and wait
-        eval "read -rp '$prompt' $var_name"
-        [ -z "$$var_name" ] && eval "$var_name='$default'"
+        read -r input <&0 2>/dev/null || true
     fi
+    eval "\$var_name=\${input:-$default}"
 }
 
 check_caddy_installed() {
@@ -120,24 +116,24 @@ setup_caddy_disguise() {
     echo ""; echo -e "${green}=== Caddy 伪装站部署 ===${plain}"
     check_caddy_installed || install_caddy || return 1
     
-    safe_read "节点域名" DOMAIN ""
+    _caddy_safe_read "节点域名" DOMAIN ""
     [ -z "$DOMAIN" ] && { echo -e "${red}域名为空${plain}"; return 1; }
     
-    safe_read "证书路径" CERT_FILE "/etc/V2bX/fullchain.cer"
-    safe_read "私钥路径" KEY_FILE "/etc/V2bX/cert.key"
+    _caddy_safe_read "证书路径" CERT_FILE "/etc/V2bX/fullchain.cer"
+    _caddy_safe_read "私钥路径" KEY_FILE "/etc/V2bX/cert.key"
     
     if [ ! -f "$CERT_FILE" ]; then
         echo -e "${yellow}⚠️ 证书不存在，继续配置后V2bX签发即生效${plain}"
     fi
     
-    safe_read "对外端口" EXTERNAL_PORT "8443"
+    _caddy_safe_read "对外端口" EXTERNAL_PORT "8443"
     
     V2BX_PORT=$(ss -tlnp | grep V2bX | grep -oE ':[0-9]+' | tr -d ':' | head -1)
     INTERNAL_PORT="${V2BX_PORT:-80}"
     echo -e "${green}V2bX 内部端口: $INTERNAL_PORT${plain}"
     
     echo ""; echo "--- 确认 ---"; echo "  域名=$DOMAIN 外部=$EXTERNAL_PORT 内部=$INTERNAL_PORT"
-    safe_read "确认(y/n)" CONFIRM "y"
+    _caddy_safe_read "确认(y/n)" CONFIRM "y"
     [[ ! "$CONFIRM" =~ ^[Yy] ]] && { echo "已取消"; return 1; }
     
     generate_fallback_page
