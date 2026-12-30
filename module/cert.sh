@@ -9,16 +9,21 @@ STATE_DIR=/etc/v2bx-caddy
 CERT_PROVIDER=''
 RELOAD_HOOK="$STATE_DIR/reload.sh"
 
+ACME_ACCOUNT_EMAIL=''   # 安装 acme.sh 时用的账号邮箱；为空则不传，acme.sh 会自动生成
+
 acme_available() { [ -x "$ACME_SH" ] || command -v acme.sh >/dev/null 2>&1; }
 
 acme() { if [ -x "$ACME_SH" ]; then "$ACME_SH" "$@"; else command acme.sh "$@"; fi; }
 
 install_acme() {
+    local email_args=()
     acme_available && return 0
     info '安装 acme.sh（证书工具）...'
     curl -fsSL --connect-timeout 15 --max-time 180 https://get.acme.sh -o /tmp/v2bx-acme-install.sh ||
         { rm -f /tmp/v2bx-acme-install.sh; return 1; }
-    sh /tmp/v2bx-acme-install.sh email=admin@example.com >/dev/null 2>&1
+    # 用域名拼一个账号邮箱；Let's Encrypt 不接受 example.com 这类占位地址
+    [ -n "$ACME_ACCOUNT_EMAIL" ] && email_args=(email="$ACME_ACCOUNT_EMAIL")
+    sh /tmp/v2bx-acme-install.sh ${email_args[@]+"${email_args[@]}"} >/dev/null 2>&1
     rm -f /tmp/v2bx-acme-install.sh
     acme_available
 }
@@ -36,7 +41,7 @@ cert_matches_domain() {  # 证书文件 域名
 acme_dns_env_names() {
     case $1 in
         ali)          echo 'Ali_Key Ali_Secret' ;;
-        cloudflare)   echo 'CF_Token CF_Account_ID' ;;
+        cloudflare)   echo 'CF_Token' ;;
         dnspod)       echo 'DP_Id DP_Key' ;;
         gdnspod)      echo 'GD_Key GD_Secret' ;;
         godaddy)      echo 'GD_Key GD_Secret' ;;
@@ -53,6 +58,27 @@ acme_dns_env_names() {
         gandi)        echo 'GANDI_LIVEDNS_KEY' ;;
         scaleway)     echo 'SCALEWAY_API_TOKEN' ;;
         aws)          echo 'AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY' ;;
+        *)            echo '' ;;
+    esac
+}
+
+# 每个凭据的获取说明，向导提问时展示
+acme_dns_env_help() {
+    case $1 in
+        CF_Token)
+            echo 'Cloudflare API Token：登录 dash.cloudflare.com → 右下角 My Profile → API Tokens → Create Token'
+            echo '  → 选 "Edit zone DNS" 模板 → Zone Resources 选 All zones（或指定 lilizy.com）→ Continue → Create'
+            echo '  → 复制生成的 Token（只显示一次）。只需要这一个，不用 Account ID。' ;;
+        Ali_Key)      echo '阿里云 AccessKey ID：ram.console.aliyun.com → 创建 AccessKey（需 AliyunDNSFullAccess 权限）' ;;
+        Ali_Secret)   echo '阿里云 AccessKey Secret' ;;
+        DP_Id)        echo 'DNSPod（腾讯云）ID：console.dnspod.cn → 用户中心 → API 密钥 → DNSPod Token → ID' ;;
+        DP_Key)       echo 'DNSpod Token 的 Key（与上面的 ID 配对）' ;;
+        GD_Key)       echo 'GoDaddy API Key：developer.godaddy.com → Keys → Create New API Key（Production）' ;;
+        GD_Secret)    echo 'GoDaddy API Secret' ;;
+        Namecheap_User) echo 'Namecheap 用户名：ap.www.namecheap.com → Profile → Tools → API Access → 开启 API' ;;
+        Namecheap_Api)  echo 'Namecheap API Key（同一页面，需加白名单服务器 IP）' ;;
+        AWS_ACCESS_KEY_ID)     echo 'AWS Access Key ID（需 AmazonRoute53FullAccess）' ;;
+        AWS_SECRET_ACCESS_KEY) echo 'AWS Secret Access Key' ;;
         *)            echo '' ;;
     esac
 }
@@ -84,7 +110,7 @@ acme_dns_option() {
 acme_issue_http() {  # 域名 base
     local domain=$1 base=$2 rc=0
     acme --issue --server letsencrypt -d "$domain" -w "$base/challenge" \
-        --keylength ec-256 --cert-file "$base/cert.pem" --key-file "$base/privkey.pem" \
+        --keylength ec-384 --cert-file "$base/cert.pem" --key-file "$base/privkey.pem" \
         --fullchain-file "$base/fullchain.pem" --log "$base/acme.log" || rc=$?
     [ $rc -eq 0 ] || { tail -n 12 "$base/acme.log" >&2 2>/dev/null || true; return 1; }
 }
@@ -95,7 +121,7 @@ acme_issue_dns() {  # 域名 provider base
         [ -n "${!name:-}" ] || { warn "缺少环境变量 $name。"; return 1; }
     done
     acme --issue --server letsencrypt -d "$domain" $(acme_dns_option "$provider") \
-        --keylength ec-256 --cert-file "$base/cert.pem" --key-file "$base/privkey.pem" \
+        --keylength ec-384 --cert-file "$base/cert.pem" --key-file "$base/privkey.pem" \
         --fullchain-file "$base/fullchain.pem" --log "$base/acme.log" || rc=$?
     [ $rc -eq 0 ] || { tail -n 12 "$base/acme.log" >&2 2>/dev/null || true; return 1; }
 }
@@ -172,6 +198,7 @@ HOOK
 cert_install() {
     local domain=$1 base="$CERT_HOME/$1" choice provider name src_cert src_key listener
     mkdir -p "$base" "$STATE_DIR"
+    ACME_ACCOUNT_EMAIL="admin@${domain#*.}"   # 签发机构的账号邮箱，用域名拼，避免占位地址被拒
     install_acme || die '无法安装 acme.sh。请检查到 get.acme.sh 的网络，或手动安装 acme.sh 后重试。'
     write_reload_hook
 
@@ -194,15 +221,18 @@ cert_install() {
                     warn '暂不支持该服务商，请换一个或改用其他方式。'; continue
                 fi
                 for name in $(acme_dns_env_names "$provider"); do
+                    help=$(acme_dns_env_help "$name")
+                    [ -n "$help" ] && printf '%s\n' "$help"
                     while :; do
-                        wiz_ask "$name" "请输入 $name" ''
+                        wiz_ask_secret "$name" "请输入 $name"
                         [ -n "${!name}" ] && break
                         warn "$name 不能为空。"
                     done
                 done
                 info "正在通过 $provider 做 DNS 验证，通常需要 1-3 分钟..."
                 if ! acme_issue_dns "$domain" "$provider" "$base"; then
-                    warn 'DNS 验证签发失败。请核对凭据、域名解析服务商，或换一种方式。'; continue
+                    warn "DNS 验证签发失败。请核对 $provider 的凭据和权限（Token 需有 DNS 编辑权限、域名在该账号下），或换一种方式。"
+                    continue
                 fi
                 CERT_PROVIDER=$provider
                 ;;

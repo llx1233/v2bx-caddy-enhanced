@@ -34,6 +34,21 @@ wiz_ask() {
     printf -v "$__var" '%s' "${__in:-$__def}"
 }
 
+# wiz_ask_secret 变量名 提示 [默认值]：同 wiz_ask，但终端下不回显输入（Token/密钥）
+wiz_ask_secret() {
+    local __var=$1 __prompt=$2 __def=${3:-} __in
+    if { true <&"$WIZ_FD"; } 2>/dev/null && [ -t "$WIZ_FD" ]; then
+        printf '%s%s: ' "$__prompt" "${__def:+[$__def] }" >&"$WIZ_FD"
+        IFS= read -r -s __in <&"$WIZ_FD" || { printf '%b\n' "${red}输入已结束，向导退出。${plain}" >&2; exit 130; }
+        printf '\n' >&"$WIZ_FD"
+    else
+        printf '%s%s: ' "$__prompt" "${__def:+[$__def] }" >&2
+        IFS= read -r __in <&"$WIZ_FD" || { printf '%b\n' "${red}输入已结束，向导退出。${plain}" >&2; exit 130; }
+    fi
+    __in=${__in%$'\r'}
+    printf -v "$__var" '%s' "${__in:-$__def}"
+}
+
 # wiz_confirm 问题 [默认值]：返回 0 表示确认
 wiz_confirm() {
     local __answer
