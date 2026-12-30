@@ -15,9 +15,38 @@ acme_available() { [ -x "$ACME_SH" ] || command -v acme.sh >/dev/null 2>&1; }
 
 acme() { if [ -x "$ACME_SH" ]; then "$ACME_SH" "$@"; else command acme.sh "$@"; fi; }
 
+# Let's Encrypt 拒绝注册的占位邮箱域名（ reserved / example TLDs ）
+acme_email_is_placeholder() {
+    case ${1,,} in
+        *@example.com|*@example.net|*@example.org|*@example|*@test|*@invalid|*@localhost|*@xxx|*@domain.com)
+            return 0 ;;
+        *)  return 1 ;;
+    esac
+}
+
+# 已安装的 acme.sh 会把账号邮箱持久化到 account.conf。如果早期版本写入了占位邮箱，
+# 签发时会在 "Registering account" 阶段被 Let's Encrypt 拒绝（forbidden domain）。
+# 这里把它替换成基于真实域名的地址，并让 acme.sh 重新注册。
+acme_fix_account_email() {
+    local conf="$ACME_HOME/account.conf" current
+    [ -f "$conf" ] || return 0
+    current=$(sed -n "s/^ACCOUNT_EMAIL='\(.*\)'$/\1/p" "$conf" 2>/dev/null | head -n1)
+    acme_email_is_placeholder "$current" || return 0
+    [ -n "$ACME_ACCOUNT_EMAIL" ] || return 0
+    info "acme.sh 的账号邮箱是占位地址（$current），改为 $ACME_ACCOUNT_EMAIL 并重新注册..."
+    cp -a "$conf" "$conf.v2bx-bak.$(date +%Y%m%d%H%M%S)"
+    sed -i "s|^ACCOUNT_EMAIL=.*|ACCOUNT_EMAIL='$ACME_ACCOUNT_EMAIL'|" "$conf"
+    # 删掉旧账号密钥，让 acme.sh 用新邮箱重新注册
+    rm -f "$ACME_HOME/ca/acme-v02.api.letsencrypt.org/directory/account.key" 2>/dev/null
+    grep -q "^ACCOUNT_EMAIL='$ACME_ACCOUNT_EMAIL'" "$conf"
+}
+
 install_acme() {
     local email_args=()
-    acme_available && return 0
+    if acme_available; then
+        acme_fix_account_email
+        return 0
+    fi
     info '安装 acme.sh（证书工具）...'
     curl -fsSL --connect-timeout 15 --max-time 180 https://get.acme.sh -o /tmp/v2bx-acme-install.sh ||
         { rm -f /tmp/v2bx-acme-install.sh; return 1; }
@@ -25,7 +54,8 @@ install_acme() {
     [ -n "$ACME_ACCOUNT_EMAIL" ] && email_args=(email="$ACME_ACCOUNT_EMAIL")
     sh /tmp/v2bx-acme-install.sh ${email_args[@]+"${email_args[@]}"} >/dev/null 2>&1
     rm -f /tmp/v2bx-acme-install.sh
-    acme_available
+    acme_available || return 1
+    acme_fix_account_email
 }
 
 # 证书和私钥都存在，且 30 天内不会过期
@@ -124,6 +154,35 @@ acme_issue_dns() {  # 域名 provider base
         --keylength ec-384 --cert-file "$base/cert.pem" --key-file "$base/privkey.pem" \
         --fullchain-file "$base/fullchain.pem" --log "$base/acme.log" || rc=$?
     [ $rc -eq 0 ] || { tail -n 12 "$base/acme.log" >&2 2>/dev/null || true; return 1; }
+}
+
+# 读 acme.log 里的关键字，给出对应的原因和处理办法。日志本身已经在签发函数里 tail 过了。
+acme_explain_failure() {  # 日志路径 方式 域名
+    local log=$1 mode=$2 domain=$3
+    [ -f "$log" ] || { warn '签发失败，且没有找到日志。请换一种方式或稍后重试。'; return 0; }
+    warn "签发失败。原因："
+    if grep -q 'forbidden domain' "$log"; then
+        warn "  • ACME 账号邮箱是占位地址（如 example.com），Let's Encrypt 拒绝注册。"
+        warn '    重新运行向导会自动修正 /root/.acme.sh/account.conf 里的邮箱。'
+    elif grep -q 'rateLimit\|too many failed\|429' "$log"; then
+        warn "  • 触发了 Let's Encrypt 的频率限制（之前失败次数太多）。"
+        warn "    日志里有 retry after 时间，等过了那个时间再试；或先选「使用已有证书」。"
+    elif grep -qi 'invalid token\|unauthorized\|invalid_api_key\|authorization\|authentication' "$log"; then
+        warn "  • DNS 服务商拒绝了请求：$mode 的凭据无效或没有权限。"
+        warn '    检查 Token 是否复制完整、是否有 Zone:DNS:Edit 权限、域名是否在该账号下。'
+    elif grep -qi 'domain not found\|no zone\|Zone.*not.*found\|is not found' "$log"; then
+        warn "  • 服务商账号下找不到域名 $domain 的区域（Zone）。"
+        warn "    确认 $domain 的 DNS 托管在 $mode，且 Token 的 Zone Resources 包含它。"
+    elif grep -qi 'dns check failed\|propagat\|txt record.*not\|cannot verify' "$log"; then
+        warn "  • TXT 记录没有在全球 DNS 生效，Let's Encrypt 验证不到。"
+        warn '    通常是刚改过 DNS 或服务商同步慢；等几分钟重试，或检查域名的 NS 是否指向该服务商。'
+    elif grep -q 'http-01\|Invalid response\|Fetch error\|Connection refused\|Timeout' "$log"; then
+        warn "  • HTTP-01 验证失败：Let's Encrypt 访问不到本机 80 端口。"
+        warn '    确认域名解析到本机、云防火墙/安全组放行了 80、本机 80 没被别的进程占用。'
+    else
+        warn "  • 未识别的错误，完整日志：$log"
+        warn "    把最后一条 [ERROR] 行贴出来即可定位。"
+    fi
 }
 
 # 把 fullchain/privkey 复制到目标位置，权限 600；内容没变就不动
@@ -231,7 +290,7 @@ cert_install() {
                 done
                 info "正在通过 $provider 做 DNS 验证，通常需要 1-3 分钟..."
                 if ! acme_issue_dns "$domain" "$provider" "$base"; then
-                    warn "DNS 验证签发失败。请核对 $provider 的凭据和权限（Token 需有 DNS 编辑权限、域名在该账号下），或换一种方式。"
+                    acme_explain_failure "$base/acme.log" "$provider" "$domain"
                     continue
                 fi
                 CERT_PROVIDER=$provider
@@ -244,7 +303,8 @@ cert_install() {
                 fi
                 info '正在通过 HTTP-01 验证签发...'
                 if ! acme_issue_http "$domain" "$base"; then
-                    warn 'HTTP 验证签发失败。请确认域名已解析到本机、80 端口已放行；也可换 DNS 验证。'; continue
+                    acme_explain_failure "$base/acme.log" http "$domain"
+                    continue
                 fi
                 ;;
             3)
