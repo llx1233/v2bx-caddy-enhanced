@@ -1,132 +1,295 @@
 #!/bin/bash
-# ============================================================
-# V2bX + Caddy 伪装站 一键部署脚本 (增强版 v1.2)
-# 
-# 用法:
-#   bash v2bx_caddy_install.sh              # 交互式终端执行（推荐）
-#   bash v2bx_caddy_install.sh --check     # 仅检查依赖，不安装
-# 请先下载并检查脚本，再从 SSH 终端运行。
+# V2bX 伪装站一键部署（增强版）
 #
-# 流程:
-#   1. 检测/安装 V2bX 核心 (调用官方 install.sh)
-#   2. 交互式生成 XBoard/V2bX 节点配置 (原 initconfig.sh 逻辑)
-#   3. 一键部署 Caddy 伪装站 (TLS终止 + 静态回落页 + vmess路径反代)
-#   4. 端到端验证
-# ============================================================
-
-set -e
+# 用法（在 SSH 终端里，以 root 运行）：
+#   bash v2bx_caddy_install.sh --check   只检查依赖，不改任何东西
+#   bash v2bx_caddy_install.sh           交互式安装
+#   bash v2bx_caddy_install.sh disguise  跳过 V2bX 安装，只（重新）配置伪装站
+#
+# 流程：
+#   0. 检查依赖            1. 安装 V2bX（已安装则跳过）
+#   2. 交互生成节点配置    3. 检测 80/443 占用 → 选伪装站后端
+#   4. 签发证书            5. 建站（Caddy / 宝塔 / 1Panel）
+#   6. 端到端验证
+#
+# 不要 `curl ... | bash`：交互需要终端，请先下载再审阅再运行。
 
 red='\033[0;31m'
 green='\033[0;32m'
 yellow='\033[0;33m'
 plain='\033[0m'
 
+MODE=install
 case ${1:-} in
-    ''|--check) ;;
-    *) printf '用法：bash v2bx_caddy_install.sh [--check]
-' >&2; exit 2 ;;
+    '')             MODE=install ;;
+    --check)        MODE=check ;;
+    disguise)       MODE=disguise ;;
+    -h|--help)
+        sed -n '2,16p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    *)
+        printf '用法：bash v2bx_caddy_install.sh [--check|disguise]\n' >&2; exit 2 ;;
 esac
-if [[ -z ${BASH_SOURCE[0]:-} ]]; then
-    printf '请先下载并审阅脚本，再用 bash v2bx_caddy_install.sh 运行。
-' >&2
-    exit 2
-fi
-SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-REPO_RAW="https://raw.githubusercontent.com/llx1233/v2bx-caddy-enhanced/main"
-MODULE_DIR=$(mktemp -d)
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || exit 1
+REPO_RAW=https://raw.githubusercontent.com/llx1233/v2bx-caddy-enhanced/main
+MODULE_DIR=$(mktemp -d) || exit 1
 trap 'rm -rf -- "$MODULE_DIR"' EXIT
+
+# ---------- 依赖 ----------
+OFFICIAL=(scripts/install.sh scripts/initconfig.sh scripts/V2bX.sh)
+LOCAL=(module/common.sh module/cert.sh module/caddy.sh module/panels.sh)
+LEGACY_MODULE=module/caddy_disguise_module.sh   # 旧版模块，仅用于提示
 
 prepare_modules() {
     local path dest
-    for path in scripts/install.sh scripts/initconfig.sh scripts/V2bX.sh module/caddy_disguise_module.sh; do
+    for path in "${OFFICIAL[@]}" "${LOCAL[@]}"; do
         dest="$MODULE_DIR/${path##*/}"
-        if [[ -f "$SCRIPT_DIR/$path" ]]; then
+        if [ -f "$SCRIPT_DIR/$path" ]; then
             cp -- "$SCRIPT_DIR/$path" "$dest" || return 1
         else
+            # 单文件模式：只有入口脚本时从仓库拉依赖
             curl -fSL --retry 2 --connect-timeout 10 --max-time 60 "$REPO_RAW/$path" -o "$dest" || {
-                printf '无法下载 %s，已停止安装。请按 README 克隆完整仓库后重试。
-' "$REPO_RAW/$path" >&2
+                printf '%b\n' "${red}无法下载 $REPO_RAW/$path${plain}" >&2
+                printf '%b\n' "${yellow}请按 README 克隆完整仓库后重试。${plain}" >&2
                 return 1
             }
         fi
-        [[ -s "$dest" ]] && bash -n "$dest" || { printf '依赖无效：%s
-' "$path" >&2; return 1; }
+        [ -s "$dest" ] || { printf '依赖为空：%s\n' "$path" >&2; return 1; }
+        bash -n "$dest" || { printf '依赖语法错误：%s\n' "$path" >&2; return 1; }
     done
 }
 
-echo '[步骤 0/4] 准备并检查安装依赖...'
-prepare_modules || exit 1
-source "$MODULE_DIR/initconfig.sh"
-source "$MODULE_DIR/caddy_disguise_module.sh"
-for fn in generate_config_file setup_caddy_disguise; do
-    declare -F "$fn" >/dev/null || { printf '缺少配置函数：%s
-' "$fn" >&2; exit 1; }
+fail() { printf '%b\n' "${red}错误：$*${plain}" >&2; exit 1; }
+
+printf '%b\n' "${green}V2bX 伪装站一键部署（增强版）${plain}"
+
+# ---------- 步骤 0：依赖 ----------
+printf '\n[步骤 0/6] 检查依赖...\n'
+prepare_modules || fail '依赖准备失败，未做任何修改。'
+# shellcheck source=/dev/null
+source "$MODULE_DIR/common.sh"
+source "$MODULE_DIR/cert.sh"
+source "$MODULE_DIR/caddy.sh"
+source "$MODULE_DIR/panels.sh"
+for fn in wiz_ask port_listener cert_install caddy_setup panel_detected; do
+    declare -F "$fn" >/dev/null || fail "缺少函数 $fn"
 done
-if [[ ${1:-} == --check ]]; then
-    echo '依赖检查通过；未执行安装或修改服务。'
-    exit 0
-fi
-[[ $EUID == 0 ]] || { echo '请以 root 运行安装。' >&2; exit 1; }
-exec 3<>/dev/tty || { echo '安装向导需要交互终端，请在 SSH 终端中运行。' >&2; exit 1; }
-# ---------- Step 1: 安装 V2bX ----------
-echo ""
-echo -e "${yellow}[步骤 1/4] 安装/更新 V2bX 核心...${plain}"
-if [ ! -f /usr/local/V2bX/V2bX ]; then
-    echo "检测到 V2bX 未安装，开始安装..."
-    # 传n跳过自动配置生成（我们自己控制）
-    (cd "$MODULE_DIR" && bash ./install.sh <<< n)
-    [[ -x /usr/local/V2bX/V2bX ]] || { echo "V2bX 安装未完成" >&2; exit 1; }
+
+[ "$MODE" = check ] && { info '依赖检查通过；未执行安装或修改服务。'; exit 0; }
+
+[ "$(id -u)" = 0 ] || fail '请以 root 运行。'
+command -v ss >/dev/null 2>&1 || fail '缺少 ss 命令（iproute2）。'
+command -v openssl >/dev/null 2>&1 || fail '缺少 openssl。'
+command -v curl >/dev/null 2>&1 || fail '缺少 curl。'
+command -v systemctl >/dev/null 2>&1 || fail '本脚本依赖 systemd。'
+
+# 交互输入走 fd 3，三种来源按优先级：
+#   1. stdin 是终端（SSH 里直接运行）        → 用 stdin
+#   2. 有 /dev/tty（stdin 被管道占用，如 bash < answers.txt） → 用 /dev/tty
+#   3. 都没有（cron/CI）                     → 用 stdin，读完即退出
+# 注意：exec 失败会终止脚本，所以先在子 shell 里探测 /dev/tty 能否打开。
+if [ -t 0 ]; then
+    exec 3<&0
+elif ( : </dev/tty ) 2>/dev/null; then
+    exec 3</dev/tty
 else
-    echo "V2bX 已存在，跳过安装步骤"
+    exec 3<&0
 fi
 
-# ---------- Step 2: 交互式生成节点配置 ----------
-echo ""
-echo -e "${yellow}[步骤 2/4] 交互式生成 V2bX 节点配置...${plain}"
-echo "(此步使用官方 initconfig.sh 逻辑，按提示填写即可)"
-echo ""
+[ -f "$SCRIPT_DIR/$LEGACY_MODULE" ] &&
+    warn "发现旧版模块 $LEGACY_MODULE，已不再使用，可以删除。"
 
-generate_config_file <&3
-
-echo '[步骤 3/4] 配置 Caddy...'
-setup_caddy_disguise <&3
-
-# ---------- Step 4: 端到端验证 ----------
-echo ""
-echo -e "${yellow}[步骤 4/4] 端到端验证...${plain}"
-sleep 3
-
-SERVICES_OK=true
-
-for svc in V2bX caddy; do
-    if systemctl is-active "$svc" >/dev/null 2>&1; then
-        echo -e "${green}  ✅ $svc: active${plain}"
-    else
-        echo -e "${red}  ❌ $svc: inactive${plain}"
-        SERVICES_OK=false
+# ---------- 步骤 1：V2bX ----------
+printf '\n[步骤 1/6] V2bX 核心...\n'
+if [ "$MODE" = disguise ]; then
+    [ -x /usr/local/V2bX/V2bX ] || fail '未检测到 V2bX，请先不带 disguise 参数运行。'
+    info 'disguise 模式：跳过 V2bX 安装和节点配置。'
+elif [ -x /usr/local/V2bX/V2bX ]; then
+    info 'V2bX 已安装，跳过安装。'
+else
+    wiz_confirm '安装 V2bX 核心（使用官方 install.sh）？' y || fail '已取消。'
+    info '运行官方安装脚本...'
+    if ! (cd "$MODULE_DIR" && bash ./install.sh <<< n); then
+        fail 'V2bX 安装失败，请查看上方日志。'
     fi
-done
+    [ -x /usr/local/V2bX/V2bX ] || fail 'V2bX 安装后未找到可执行文件。'
+fi
 
-# Test disguise page access
-DOMAIN=$(grep -oP '"CertDomain":\s*"\K[^"]+' /etc/V2bX/config.json 2>/dev/null | head -1)
-if [ -n "$DOMAIN" ]; then
-    PORT=8443
-    if ss -tlnp | grep -q ":$PORT "; then
-        HTTP=$(curl -sk --max-time 10 -o /dev/null -w '%{http_code}' "https://${DOMAIN}:${PORT}/" 2>/dev/null)
-        if [ "$HTTP" = "200" ]; then
-            echo -e "${green}  ✅ 伪装站 https://${DOMAIN}:${PORT} → HTTP 200${plain}"
-        else
-            echo -e "${yellow}  ⚠️  伪装站返回 HTTP $HTTP (证书可能未签发，稍后重试)${plain}"
+# ---------- 步骤 2：节点配置 ----------
+printf '\n[步骤 2/6] 节点配置...\n'
+if [ "$MODE" = disguise ]; then
+    info 'disguise 模式：沿用现有 /etc/V2bX/config.json。'
+else
+    # shellcheck source=/dev/null
+    source "$MODULE_DIR/initconfig.sh"
+    if wiz_confirm '现在交互生成 /etc/V2bX/config.json（面板地址、API Key、节点 ID、协议）？' y; then
+        generate_config_file <&3 || fail '节点配置生成失败。'
+    else
+        [ -f /etc/V2bX/config.json ] || fail '没有配置文件，V2bX 无法启动。'
+        info '沿用现有 /etc/V2bX/config.json。'
+    fi
+fi
+systemctl enable V2bX >/dev/null 2>&1
+systemctl is-active V2bX >/dev/null 2>&1 || { systemctl restart V2bX; sleep 3; }
+systemctl is-active V2bX >/dev/null 2>&1 || {
+    journalctl -u V2bX -n 15 --no-pager >&2 || true
+    fail 'V2bX 未运行。常见原因：XBoard 里该节点的服务端端口是 80/443 或被占用，请改成空闲端口后重试。'
+}
+
+# ---------- 步骤 3：伪装站参数 ----------
+printf '\n[步骤 3/6] 伪装站...\n'
+step '--- 伪装站配置 ---'
+DEFAULT_DOMAIN=$(config_cert_domain)
+wiz_ask_domain DISGUISE_DOMAIN '伪装域名（节点域名，需已解析到本机）' "$DEFAULT_DOMAIN"
+
+# 80/443 的占用情况决定后端
+L80=$(port_listener 80); L443=$(port_listener 443)
+V2BX_PORTS=$(v2bx_listen_ports)
+printf '  80  端口：%s\n' "${L80:-空闲}"
+printf '  443 端口：%s\n' "${L443:-空闲}"
+printf '  V2bX 监听：%s\n' "${V2BX_PORTS:-未监听}"
+
+if panel_owns_web_ports; then
+    BACKEND=$PANEL_KIND
+    case $BACKEND in
+        bt)     info '检测到宝塔面板占用 80/443，将用它自带的 Nginx 建站。' ;;
+        1panel) info '检测到 1Panel 占用 80/443，将用它自带的 OpenResty 建站。' ;;
+    esac
+    wiz_confirm "在 ${BACKEND} 中新建站点 ${DISGUISE_DOMAIN} 并配置伪装站？" y || fail '已取消。'
+else
+    panel_detected && info "检测到 ${PANEL_KIND}，但它没有占用 80/443，改用独立 Caddy。"
+    BACKEND=caddy
+    wiz_confirm '没有 Web 面板占用 80/443，使用独立 Caddy 做伪装站？' y || fail '已取消。'
+fi
+
+# 对外端口：面板后端默认 443（面板 Web 服务本来就监听 443），Caddy 默认 8443
+if [ "$BACKEND" = caddy ]; then
+    DEFAULT_EXT=8443
+    [ -z "$L443" ] && DEFAULT_EXT=443
+else
+    DEFAULT_EXT=443
+fi
+while :; do
+    wiz_ask_port EXT_PORT '客户端连接的对外端口' "$DEFAULT_EXT"
+    # Caddy 模式下不能用 80（会挡住证书验证），443 被别的进程占了也不行
+    if [ "$BACKEND" = caddy ]; then
+        if [ "$EXT_PORT" = 80 ]; then
+            warn 'Caddy 模式下请避开 80 端口（证书验证需要它），例如 443 或 8443。'; continue
+        fi
+        if [ -n "$L443" ] && [ "$EXT_PORT" = 443 ]; then
+            warn "443 已被 $L443 占用，请换一个端口（如 8443）。"; continue
         fi
     fi
+    break
+done
+
+# 内部端口：V2bX 监听端口，来自面板下发的节点配置
+case $V2BX_PORTS in
+    ''|*' '*) INT_PORT='' ;;   # 未监听或多个端口，让用户填
+    *)        INT_PORT=$V2BX_PORTS ;;
+esac
+while :; do
+    wiz_ask_port INT_PORT 'V2bX 监听端口（XBoard 节点里填的服务端端口）' "${INT_PORT:-8443}"
+    [ "$INT_PORT" = "$EXT_PORT" ] && { warn '对外端口和内部端口不能相同。'; continue; }
+    if [ -z "$(port_listener "$INT_PORT" | grep V2bX)" ]; then
+        warn "V2bX 没有监听 $INT_PORT。请确认 XBoard 里的节点端口。"
+        wiz_confirm '仍要使用这个端口？' n || continue
+    fi
+    break
+done
+
+# 面板里自定义的 WS 路径
+wiz_ask EXTRA_PATHS '面板里自定义的 WS/gRPC 路径（多个用空格分隔，没有就直接回车）' ''
+EXTRA_PROXY_PATHS=''
+for p in $EXTRA_PATHS; do
+    case $p in
+        /*) EXTRA_PROXY_PATHS="$EXTRA_PROXY_PATHS $p" ;;
+        *)  warn "路径 $p 已忽略（必须以 / 开头）。" ;;
+    esac
+done
+
+step '--- 确认伪装站配置 ---'
+printf '  域名：%s\n' "$DISGUISE_DOMAIN"
+printf '  后端：%s\n' "$BACKEND"
+printf '  客户端连接：%s:%s\n' "$DISGUISE_DOMAIN" "$EXT_PORT"
+printf '  转发到 V2bX：127.0.0.1:%s\n' "$INT_PORT"
+printf '  代理路径：%s\n' "$(echo "${DEFAULT_PROXY_PATHS:-} ${EXTRA_PROXY_PATHS}" | tr -s ' ')"
+case $BACKEND in
+    bt|1panel) printf '  访问 80 端口会跳转到 %s\n' "$EXT_PORT" ;;
+esac
+wiz_confirm '开始部署？' y || fail '已取消，未做任何修改。'
+
+# ---------- 步骤 4：证书 ----------
+printf '\n[步骤 4/6] 证书...\n'
+# V2bX 的 http 证书模式会抢 80 端口：80 被占用时改成 self，由本脚本提供证书
+if [ "$(v2bx_cert_mode)" = http ] && [ -n "$L80" ]; then
+    v2bx_switch_certmode_to_self
+fi
+cert_install "$DISGUISE_DOMAIN" || fail '证书获取失败。'
+# V2bX 用 self 模式时读取固定路径
+if [ "$(v2bx_cert_mode)" = self ]; then
+    cert_deliver "$DISGUISE_DOMAIN" /etc/V2bX/fullchain.cer /etc/V2bX/cert.key
+    systemctl restart V2bX; sleep 3
 fi
 
-echo ""
-if [ "$SERVICES_OK" = true ]; then
-    echo -e "${green}🎉 全部部署完成！${plain}"
-    echo -e "${green}   管理命令: V2bX start/stop/restart/log${plain}"
-    echo -e "${green}   Caddy日志: journalctl -u caddy -f${plain}"
-    echo -e "${green}   回滚Caddy: systemctl disable --now caddy && rm /etc/systemd/system/caddy.service${plain}"
+# ---------- 步骤 5：建站 ----------
+printf '\n[步骤 5/6] 建站...\n'
+case $BACKEND in
+    caddy)  caddy_setup "$DISGUISE_DOMAIN" "$EXT_PORT" "$INT_PORT" ;;
+    bt)     bt_setup "$DISGUISE_DOMAIN" "$EXT_PORT" "$INT_PORT" ;;
+    1panel) op_setup "$DISGUISE_DOMAIN" "$EXT_PORT" "$INT_PORT" ;;
+    *)      fail "未知后端 $BACKEND" ;;
+esac || fail '伪装站部署失败。'
+
+# ---------- 步骤 6：验证 ----------
+printf '\n[步骤 6/6] 验证...\n'
+VERIFY_OK=1
+check() {  # 名称 命令...
+    local name=$1; shift
+    if "$@" >/dev/null 2>&1; then
+        printf '  %b[通过]%b %s\n' "$green" "$plain" "$name"
+    else
+        printf '  %b[失败]%b %s\n' "$red" "$plain" "$name"
+        VERIFY_OK=0
+    fi
+}
+
+check 'V2bX 运行中' systemctl is-active V2bX
+case $BACKEND in
+    caddy)  check 'Caddy 运行中' systemctl is-active caddy ;;
+    bt)     WEB_LISTENER=$(port_listener "$EXT_PORT")
+            case $WEB_LISTENER in
+                *nginx*) printf '  %b[通过]%b Nginx 监听对外端口\n' "$green" "$plain" ;;
+                *) printf '  %b[失败]%b Nginx 监听对外端口（实际：%s）\n' "$red" "$plain" "${WEB_LISTENER:-无}"; VERIFY_OK=0 ;;
+            esac ;;
+    1panel) WEB_LISTENER=$(port_listener "$EXT_PORT")
+            case $WEB_LISTENER in
+                *nginx*|*openresty*) printf '  %b[通过]%b OpenResty 监听对外端口\n' "$green" "$plain" ;;
+                *) printf '  %b[失败]%b OpenResty 监听对外端口（实际：%s）\n' "$red" "$plain" "${WEB_LISTENER:-无}"; VERIFY_OK=0 ;;
+            esac ;;
+esac
+check '证书与域名匹配' cert_matches_domain "$CERT_HOME/$DISGUISE_DOMAIN/fullchain.pem" "$DISGUISE_DOMAIN"
+check '证书链完整' openssl verify -untrusted "$CERT_HOME/$DISGUISE_DOMAIN/fullchain.pem"
+# 不加 -k：客户端必须信任证书
+HTTPS_CODE=$(curl -sS --connect-timeout 8 --max-time 15 -o /dev/null -w '%{http_code}' \
+    "https://${DISGUISE_DOMAIN}:${EXT_PORT}/" 2>/dev/null || true)
+if [ "$HTTPS_CODE" = 200 ]; then
+    printf '  %b[通过]%b 伪装页返回 200\n' "$green" "$plain"
 else
-    echo -e "${red}⚠️  部分服务异常，请检查上方错误信息${plain}"
+    printf '  %b[失败]%b 伪装页返回 %s（需要 200）\n' "$red" "$plain" "${HTTPS_CODE:-无响应}"
+    VERIFY_OK=0
 fi
+check 'TLS 握手' openssl s_client -connect "127.0.0.1:$EXT_PORT" -servername "$DISGUISE_DOMAIN" -brief </dev/null
+
+printf '\n'
+if [ "$VERIFY_OK" = 1 ]; then
+    info '伪装站部署完成。'
+else
+    warn '部分检查未通过。常见原因：云防火墙/安全组没放行对外端口、DNS 还没生效。请看上方日志。'
+fi
+printf '\n客户端节点参数（在 XBoard 节点里填写）：\n'
+printf '  地址：%s    端口：%s\n' "$DISGUISE_DOMAIN" "$EXT_PORT"
+printf '  TLS：开启    SNI：%s    传输：ws\n' "$DISGUISE_DOMAIN"
+printf '  服务端监听端口：%s（V2bX 实际监听的端口）\n' "$INT_PORT"
+[ -n "${EXTRA_PROXY_PATHS// /}" ] && printf '  自定义路径：%s\n' "$EXTRA_PROXY_PATHS"
+printf '\n如果 XBoard 节点端口不是 %s，改成它后重启：systemctl restart V2bX\n' "$INT_PORT"

@@ -1,80 +1,107 @@
-# V2bX + Caddy 伪装站一键部署 (增强版)
+# v2bx-caddy-enhanced
 
-基于 [V2bX-script](https://github.com/wyx2685/V2bX-script) 的增强版本，新增 **Caddy 反向代理伪装站**功能。
+V2bX 节点伪装站一键部署。基于 [V2bX-script](https://github.com/wyx2685/V2bX-script)，增加 Web 伪装站：对外是一个普通 HTTPS 网站，VMess/VLESS/Trojan 流量经固定路径转发给 V2bX。
 
-## 特性
+## 做了什么
 
-- ✅ 一键交互式部署 V2bX + XBoard/V2board 对接
-- ✅ 自动安装 Caddy（从 GitHub Releases 下载对应架构二进制）
-- ✅ TLS 终止 + HTTP/2/h3 支持
-- ✅ 静态 HTML 回落页（伪装正常网站，对抗 GFW 主动探测）
-- ✅ VMess/Trojan/VLESS 等路径自动反代到 V2bX
-- ✅ systemd 服务管理 + 开机自启
-- ✅ Server 头伪装为 nginx（不暴露 Caddy）
-- ✅ 兼容交互模式和管道/非交互模式
+1. 安装 V2bX（已安装则跳过），交互生成 `/etc/V2bX/config.json`
+2. 检测 80/443 端口占用，**自动选择伪装站后端**：
+   - 被宝塔面板占用 → 用宝塔自带 Nginx 建站
+   - 被 1Panel 占用 → 用 1Panel 自带 OpenResty 建站
+   - 空闲或被其他进程占用 → 独立 Caddy
+3. 签发证书（DNS 验证 / HTTP 验证 / 已有证书），自动续期并同步到 V2bX 和 Web 服务
+4. 端到端验证：服务状态、端口监听、证书、TLS 握手、伪装页
 
-## 使用方法
+## 使用
 
-### 全新部署（交互式 SSH 终端）
-
-首次部署推荐克隆完整仓库。入口会从同一份代码加载 `scripts/` 和 `module/`，不用为每个依赖单独访问 raw.githubusercontent.com。以下命令只下载并检查安装文件，不会修改服务：
+在 VPS 的 SSH 终端里以 root 运行。先克隆仓库、检查依赖，再启动向导：
 
 ```bash
-git clone --depth 1 --branch main https://github.com/llx1233/v2bx-caddy-enhanced.git &&
-cd v2bx-caddy-enhanced &&
-bash -n v2bx_caddy_install.sh && bash v2bx_caddy_install.sh --check
+git clone --depth 1 --branch main https://github.com/llx1233/v2bx-caddy-enhanced.git
+cd v2bx-caddy-enhanced
+bash v2bx_caddy_install.sh --check    # 只检查依赖，不改任何东西
+bash v2bx_caddy_install.sh            # 交互式安装
 ```
 
-已有克隆不要重复 clone。在该仓库的 `main` 分支运行 `git pull --ff-only`，再运行上面的检查。若 pull 失败，请先解决错误，不要继续安装。
+已有克隆时先 `git pull --ff-only`，再运行 `--check`。
 
-检查通过后，在同一目录审阅入口和依赖脚本，再单独启动向导（需要 root）：
+其他模式：
 
 ```bash
-bash v2bx_caddy_install.sh
+bash v2bx_caddy_install.sh disguise   # 跳过 V2bX 安装，只重新配置伪装站
 ```
 
-如果审阅时用了 `less`，看到源码和底部的 `:` 或 `(END)` 表示正在查看文件。按 `q` 返回命令行，不要把显示的源码粘贴进终端。`--check` 只检查安装依赖，不代表节点已部署。
+不要用 `curl ... | bash`：向导需要终端交互。单文件模式（只下载入口脚本）会从本仓库拉取依赖，需要能访问 GitHub Raw。
 
-单文件模式也支持：下载 `main` 分支的 `v2bx_caddy_install.sh` 到一个新目录，从文件运行 `--check`。此模式需要能访问 GitHub Raw；下载受限时请用上面的完整仓库方式。请勿使用 `curl | bash`。
+## 向导会问什么
 
-### 仅部署 Caddy 伪装站（已有 V2bX 环境）
-
-```bash
-source module/caddy_disguise_module.sh && setup_caddy_disguise
-```
-
-## 交互提示说明
-
-脚本会依次询问：
-
-| 步骤 | 问题 | 默认值 |
+| 步骤 | 内容 | 说明 |
 |---|---|---|
-| 1 | 机场网址 | - |
-| 2 | 面板 API Key | - |
-| 3 | 固定地址/Key? | y/n |
-| 4 | 核心类型 (xray/sing/hysteria2) | - |
-| 5 | 节点协议 (vmess/vless/ss/...) | - |
-| 6 | TLS 配置 + 证书模式 | http/self/dns |
-| 7 | **Caddy 域名** | - |
-| 8 | **证书路径** | `/etc/V2bX/fullchain.cer` |
-| 9 | **私钥路径** | `/etc/V2bX/cert.key` |
-| 10 | **对外端口** | `8443` |
-| 11 | 确认配置 | y/n |
+| 1 | 是否安装 V2bX | 调用官方 `install.sh` |
+| 2 | 面板地址、API Key、节点 ID、协议 | 官方 `initconfig.sh` 的流程 |
+| 3 | 伪装域名、对外端口、V2bX 监听端口 | 自动检测 80/443 占用并推荐后端 |
+| 4 | 证书方式 | 80 被占用时禁用 HTTP 验证 |
+| 5 | 确认部署 | 展示完整配置后再动手 |
+| 6 | 验证结果 | 任一项失败都会标出 |
 
-## 架构图
+自定义 WS 路径（面板里改过默认路径时）在第 3 步填写，多个用空格分隔。
+
+## 端口关系
 
 ```
-客户端 ──HTTPS──► Caddy (:8443) ──┬── /ws* /xray* ... ──► V2bX (:80, vmess inbound)
-                                    └── 其他路径 ──────────► /var/www/html (伪装页)
+客户端 ──HTTPS──► 对外端口（443 或 8443，Web 服务做 TLS）
+                    ├── /ws /xray /vless … → 127.0.0.1:<V2bX 端口>
+                    └── 其他路径 → 伪装页
 ```
 
-## 注意事项
+- **对外端口**：客户端连接的端口。宝塔/1Panel 后端默认 443；Caddy 后端在 443 空闲时默认 443，否则 8443。
+- **V2bX 监听端口**：XBoard 节点里填的**服务端端口**，V2bX 进程实际监听的端口。**不要填 80/443**，否则会和 Web 服务抢端口。脚本会检测并提示。
 
-- Caddy 必须使用 `run` 模式（不能用 `start`，否则 systemd 会杀掉 fork 的后台进程）
-- 全局配置需 `auto_https off`（避免抢 80 端口做 HTTP→HTTPS 跳转）
-- V2bX 监听端口由面板下发，脚本自动检测当前实际端口作为反代目标
-- 证书复用 V2bX 的 ACME 签发结果，无需单独管理
+## 证书
+
+- **DNS 验证**（推荐）：不需要 80 端口。支持 ali / cloudflare / dnspod / godaddy / namecheap / aws 等，凭据保存在 `/etc/v2bx-caddy/acme-dns.conf`（600）。
+- **HTTP 验证**：80 端口空闲时可用。
+- **已有证书**：填 PEM 证书和私钥路径。
+
+证书存在 `/etc/v2bx-caddy/certs/<域名>/`，由 acme.sh 自动续期，续期后通过 `/etc/v2bx-caddy/reload.sh` 同步到所有登记的目标并重载服务。
+
+V2bX 的 `CertMode` 如果是 `http` 而 80 已被占用，向导会询问是否改为 `self`（备份原配置后修改），由本脚本提供证书文件。否则 V2bX 会反复尝试 HTTP-01 验证并触发 Let's Encrypt 限流。
+
+## 80/443 被面板占用时的处理
+
+- **宝塔**：先用面板 CLI 建站（面板里可见），CLI 版本不兼容时直接写站点配置。站点配置在 `/www/server/panel/vhost/nginx/<域名>.conf`，原配置自动备份。
+- **1Panel**：在 `conf.d/` 下写站点配置，网页放在 `www/sites/<域名>/index/`，通过 `docker exec` 让 OpenResty 校验并重载。容器名按镜像名匹配，不依赖默认命名。
+
+两种面板后端都会把 80 端口的访问 301 跳转到对外端口。
+
+## 验证
+
+```bash
+systemctl status V2bX caddy        # Caddy 后端
+journalctl -u caddy -n 30          # Caddy 日志
+openssl s_client -connect 域名:端口 -servername 域名 -brief </dev/null
+curl -sI https://域名:端口/         # 不加 -k，确认证书受信任
+```
+
+客户端节点参数：地址 = 伪装域名，端口 = 对外端口，TLS 开启，SNI = 伪装域名，传输 = ws。
+
+## 回滚
+
+- Caddy 后端：`systemctl disable --now caddy && rm /etc/systemd/system/caddy.service`
+- 宝塔/1Panel：站点配置旁有 `.v2bx-bak.<时间戳>` 备份，恢复后 `nginx -s reload`
+- V2bX 配置：`/etc/V2bX/config.json.bak.<时间戳>`
+
+## 文件
+
+```
+v2bx_caddy_install.sh   入口：流程编排、交互、验证
+module/common.sh        输入、输出、只读探测、伪装页
+module/cert.sh          acme.sh 签发、续期钩子、证书交付
+module/caddy.sh         独立 Caddy 后端
+module/panels.sh        宝塔 / 1Panel 后端
+scripts/                官方 V2bX-script（install / initconfig / 管理命令）
+```
 
 ## License
 
-MIT
+MIT。V2bX 和 V2bX-script 的版权归属其原作者。

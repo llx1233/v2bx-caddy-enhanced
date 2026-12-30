@@ -1,0 +1,160 @@
+#!/bin/bash
+# v2bx-caddy-enhanced 共享工具：输出、交互输入、只读探测、伪装页。
+# 本文件只被入口脚本 source，不会单独执行。
+
+red='\033[0;31m'
+green='\033[0;32m'
+yellow='\033[0;33m'
+plain='\033[0m'
+
+WIZ_FD=${WIZ_FD:-3}
+
+info() { printf '%b\n' "${green}$*${plain}"; }
+warn() { printf '%b\n' "${yellow}$*${plain}"; }
+die()  { printf '%b\n' "${red}错误：$*${plain}" >&2; exit 1; }
+step() { printf '\n%b\n' "${green}$*${plain}"; }
+
+# wiz_ask 变量名 提示 [默认值]
+# 固定从 fd 3 读一行：fd 3 是终端时提示写到终端，否则写到 stderr。
+# 这样 SSH 终端和 `bash x.sh < answers.txt` 两种运行方式都能工作。
+wiz_ask() {
+    local __var=$1 __prompt=$2 __def=${3:-} __in
+    if { true <&"$WIZ_FD"; } 2>/dev/null && [ -t "$WIZ_FD" ]; then
+        # fd 3 是终端：提示直接写到它，和输入在同一处
+        printf '%s%s: ' "$__prompt" "${__def:+[$__def] }" >&"$WIZ_FD"
+    else
+        # fd 3 是管道/文件（自动化）：提示写到 stderr，不打断输入流
+        printf '%s%s: ' "$__prompt" "${__def:+[$__def] }" >&2
+    fi
+    if ! IFS= read -r __in <&"$WIZ_FD" 2>/dev/null; then
+        printf '%b\n' "${red}输入已结束，向导退出。${plain}" >&2
+        exit 130
+    fi
+    __in=${__in%$'\r'}
+    printf -v "$__var" '%s' "${__in:-$__def}"
+}
+
+# wiz_confirm 问题 [默认值]：返回 0 表示确认
+wiz_confirm() {
+    local __answer
+    wiz_ask __answer "$1 (y/n)" "${2:-y}"
+    case $__answer in
+        y|Y|yes|YES) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# wiz_ask_port 变量名 提示 默认值：只接受 1-65535
+wiz_ask_port() {
+    local __value
+    while :; do
+        wiz_ask __value "$2" "$3"
+        if [[ $__value =~ ^[0-9]+$ ]] && (( __value >= 1 && __value <= 65535 )); then
+            printf -v "$1" '%s' "$__value"
+            return 0
+        fi
+        warn '请输入 1-65535 之间的端口号。'
+    done
+}
+
+# wiz_ask_domain 变量名 提示 [默认值]：校验主机名格式并转为小写
+wiz_ask_domain() {
+    local __value
+    while :; do
+        wiz_ask __value "$2" "$3"
+        __value=${__value,,}
+        if [[ $__value =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]]; then
+            printf -v "$1" '%s' "$__value"
+            return 0
+        fi
+        warn '域名格式不正确，例如 node1.example.com。'
+    done
+}
+
+# ---- 只读探测（任何情况下都返回 0）----
+port_listener() {  # 端口 → "进程名"（如 nginx / V2bX）；无监听时输出空
+    { ss -ltnpH "sport = :$1" 2>/dev/null || true; } |
+        awk -F'"' '/users:/ { print $2 }' | head -n 1
+}
+
+v2bx_cert_mode() {  # config.json 里第一个 CertMode
+    awk 'match($0, /"CertMode"[ \t]*:[ \t]*"[a-z]+"/) {
+        s = substr($0, RSTART, RLENGTH); sub(/^.*"/, "", s); print s; exit }' \
+        /etc/V2bX/config.json 2>/dev/null
+    return 0
+}
+
+config_cert_domain() {  # config.json 里第一个 CertDomain
+    awk 'match($0, /"CertDomain"[ \t]*:[ \t]*"[^"]+"/) {
+        s = substr($0, RSTART, RLENGTH); sub(/^.*"/, "", s); print s; exit }' \
+        /etc/V2bX/config.json 2>/dev/null
+    return 0
+}
+
+v2bx_listen_ports() {  # V2bX 当前监听的 TCP 端口，去重、空格分隔
+    { ss -ltnpH 2>/dev/null || true; } |
+        awk '/"V2bX"/ { n = split($4, a, ":"); print a[n] }' | sort -un | tr '\n' ' ' |
+        sed 's/ $//'
+    return 0
+}
+
+host_has_ipv6() { [ -f /proc/net/if_inet6 ]; }
+
+host_ipv4_addrs() {
+    { ip -4 -o addr show scope global 2>/dev/null || true; } | awk '{print $4}' | cut -d/ -f1
+}
+
+cert_matches_domain() {  # 证书文件 域名
+    [ -s "$1" ] && openssl x509 -in "$1" -noout -subject 2>/dev/null | grep -qi "CN *= *$2"
+}
+
+# 当 80 端口被面板持有时，V2bX 的 http 证书模式会不断重试并触发 Let's Encrypt 限流。
+# 询问后改成 self：V2bX 直接读取 /etc/V2bX 下的证书文件，由向导负责签发和续期。
+v2bx_switch_certmode_to_self() {
+    local mode backup
+    mode=$(v2bx_cert_mode)
+    [ "$mode" = http ] || return 0
+    warn 'V2bX 证书模式为 http，但 80 端口已被占用：HTTP-01 验证会失败并反复重试，可能触发 Let’s Encrypt 限流。'
+    wiz_confirm '把 /etc/V2bX/config.json 中的 CertMode 改为 self，改用本向导签发的证书文件？' y ||
+        die '已取消。请自行调整证书模式后再运行。'
+    backup="/etc/V2bX/config.json.bak.$(date +%Y%m%d%H%M%S)"
+    cp -a /etc/V2bX/config.json "$backup" || die '备份 config.json 失败。'
+    sed -i 's/"CertMode"[[:space:]]*:[[:space:]]*"http"/"CertMode": "self"/g' /etc/V2bX/config.json
+    if [ "$(v2bx_cert_mode)" = http ]; then
+        die "修改 CertMode 失败，原文件备份在 $backup。"
+    fi
+    info "已改为 self（备份：$backup），重启 V2bX..."
+    systemctl restart V2bX
+    sleep 4
+    if ! systemctl is-active V2bX >/dev/null 2>&1; then
+        journalctl -u V2bX -n 15 --no-pager >&2 || true
+        die 'V2bX 重启后未运行。若日志出现 bind: address already in use，说明 XBoard 中该节点端口是 80/443 或面板端口，请改为空闲端口（例如 8443）后重新运行。'
+    fi
+}
+
+# ---- 伪装页 ----
+write_disguise_page() {  # 目录
+    mkdir -p "$1" || return 1
+    cat >"$1/index.html" <<'HTML'
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Service Status</title>
+<style>
+body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;margin:0;padding:60px 20px;background:#f7f7f7;color:#333}
+main{max-width:640px;margin:0 auto}h1{font-size:24px;margin:0 0 12px}
+p{line-height:1.7;color:#555}footer{color:#999;font-size:13px;margin-top:48px;border-top:1px solid #ddd;padding-top:16px}
+</style>
+</head>
+<body><main>
+<h1>Service Status</h1>
+<p>All systems are operating normally. This page is served for monitoring and maintenance purposes.</p>
+<footer>Last updated: __DATE__</footer>
+</main></body></html>
+HTML
+    sed -i "s|__DATE__|$(date +%Y-%m-%d)|" "$1/index.html"
+    chmod 755 "$1" "$1/.." 2>/dev/null || true
+    chmod 644 "$1/index.html"
+}
