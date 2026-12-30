@@ -64,10 +64,6 @@ cert_files_valid() {
         openssl x509 -in "$1" -noout -checkend $((30 * 86400)) >/dev/null 2>&1
 }
 
-cert_matches_domain() {  # 证书文件 域名
-    [ -s "$1" ] && openssl x509 -in "$1" -noout -subject 2>/dev/null | grep -qi "CN *= *$2"
-}
-
 acme_dns_env_names() {
     case $1 in
         ali)          echo 'Ali_Key Ali_Secret' ;;
@@ -261,6 +257,23 @@ cert_install() {
     install_acme || die '无法安装 acme.sh。请检查到 get.acme.sh 的网络，或手动安装 acme.sh 后重试。'
     write_reload_hook
 
+    # 之前导入过外部证书（如宝塔签发的）：先从来源同步，面板续期后这里自动跟上
+    if [ -s "$base/source" ]; then
+        local src_cert src_key
+        src_cert=$(sed -n 1p "$base/source"); src_key=$(sed -n 2p "$base/source")
+        if [ -s "$src_cert" ] && [ -s "$src_key" ] &&
+           { ! cmp -s "$src_cert" "$base/fullchain.pem" 2>/dev/null ||
+             ! cmp -s "$src_key"   "$base/privkey.pem" 2>/dev/null; }; then
+            if cert_matches_domain "$src_cert" "$domain"; then
+                cp -f "$src_cert" "$base/fullchain.pem" && cp -f "$src_key" "$base/privkey.pem" &&
+                    chmod 600 "$base/"*.pem && info '来源证书已更新，已同步最新版本。'
+            else
+                warn "来源证书 $src_cert 已不再覆盖 $domain，需要重新选择证书。"
+                rm -f "$base/source" "$base/fullchain.pem" "$base/privkey.pem"
+            fi
+        fi
+    fi
+
     if cert_files_valid "$base/fullchain.pem" "$base/privkey.pem"; then
         info "检测到 $domain 的可用证书，直接使用。"
         return 0
@@ -310,22 +323,40 @@ cert_install() {
             3)
                 wiz_ask src_cert '证书文件路径（fullchain.pem）' ''
                 wiz_ask src_key '私钥文件路径（privkey.pem）' ''
+                if [ ! -s "$src_cert" ]; then
+                    warn "证书文件不存在或为空：$src_cert"; continue
+                fi
+                if [ ! -s "$src_key" ]; then
+                    warn "私钥文件不存在或为空：$src_key"; continue
+                fi
                 if ! cert_matches_domain "$src_cert" "$domain"; then
-                    warn "证书不存在或与 $domain 不匹配。"; continue
+                    warn "证书不覆盖 $domain。该证书覆盖的主机名："
+                    cert_hostnames "$src_cert" 2>/dev/null | sed 's/^/    /' | head -n 10 >&2
+                    continue
                 fi
                 if ! openssl pkey -in "$src_key" -noout >/dev/null 2>&1; then
-                    warn '私钥文件不存在或不是合法的 PEM 私钥。'; continue
+                    warn '私钥文件不是合法的 PEM 私钥。'; continue
                 fi
                 cp -f "$src_cert" "$base/fullchain.pem" && cp -f "$src_key" "$base/privkey.pem" ||
                     { warn '复制证书失败。'; continue; }
                 chmod 600 "$base/"*.pem
-                info '已导入现有证书。'
+                # 记录来源：以后每次部署都从源路径重新同步，这样面板续期后这里也跟着更新
+                printf '%s\n%s\n' "$src_cert" "$src_key" >"$base/source"
+                chmod 600 "$base/source"
+                info "已导入现有证书（来源：$src_cert）。"
+                info '该证书由其签发方（如宝塔/acme.sh）负责续期，本脚本每次部署时自动同步最新版本。'
                 ;;
             *) warn '请输入 1、2 或 3。'; continue ;;
         esac
         cert_files_valid "$base/fullchain.pem" "$base/privkey.pem" && break
         warn '没有拿到可用证书，请重新选择。'
     done
+
+    # 导入的证书由签发方续期，本脚本不注册 acme.sh 续期，只在部署时从来源同步
+    if [ -f "$base/source" ]; then
+        info '续期由证书签发方负责（如宝塔面板）。'
+        return 0
+    fi
 
     # DNS 验证的凭据写入 acme.sh 配置，续期时才能继续通过 DNS 验证
     if [ -n "$CERT_PROVIDER" ]; then

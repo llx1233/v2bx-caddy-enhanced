@@ -119,8 +119,40 @@ host_ipv4_addrs() {
     { ip -4 -o addr show scope global 2>/dev/null || true; } | awk '{print $4}' | cut -d/ -f1
 }
 
+# 列出证书覆盖的所有主机名：SAN（DNS:）里的条目 + 主体 CN。现代证书以 SAN 为准。
+cert_hostnames() {  # 证书文件
+    [ -s "$1" ] || return 1
+    {
+        openssl x509 -in "$1" -noout -ext subjectAltName 2>/dev/null |
+            grep -oE 'DNS:[^,]+' | sed 's/^DNS://' |
+            tr 'A-Z' 'a-z'
+        openssl x509 -in "$1" -noout -subject 2>/dev/null |
+            sed -n 's/.*CN *= *\([^,]*\).*/\1/p' | tr 'A-Z' 'a-z'
+    } | grep -v '^$'
+    return 0
+}
+
+# 证书是否覆盖该域名：精确匹配，或通配符 *.example.com 匹配一级子域。
+# 通配符只匹配一层（*.lilizy.com 覆盖 hk02.lilizy.com，不覆盖 a.b.lilizy.com）。
 cert_matches_domain() {  # 证书文件 域名
-    [ -s "$1" ] && openssl x509 -in "$1" -noout -subject 2>/dev/null | grep -qi "CN *= *$2"
+    local cert=$1 domain=${2,,} name wildcard
+    [ -s "$cert" ] || return 1
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        if [ "$name" = "$domain" ]; then
+            return 0
+        fi
+        case $name in
+            '*.'*)
+                wildcard=${name#\*.}              # example.com
+                case $domain in
+                    *.*."$wildcard") ;;             # 二级以上子域，不匹配
+                    *."$wildcard") return 0 ;;     # 一级子域，匹配
+                esac
+                ;;
+        esac
+    done < <(cert_hostnames "$cert")
+    return 1
 }
 
 # 当 80 端口被面板持有时，V2bX 的 http 证书模式会不断重试并触发 Let's Encrypt 限流。
