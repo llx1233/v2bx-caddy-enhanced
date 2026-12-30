@@ -15,25 +15,27 @@
 
 ## 使用方法
 
-### 全新部署
+### 全新部署（交互式 SSH 终端）
+
+首次部署推荐克隆完整仓库。入口会从同一份代码加载 `scripts/` 和 `module/`，不用为每个依赖单独访问 raw.githubusercontent.com。以下命令只下载并检查安装文件，不会修改服务：
 
 ```bash
-# SSH 到目标 VPS
-ssh root@YOUR_SERVER_IP
-
-# 运行一键脚本
-curl -fSL https://raw.githubusercontent.com/llx1233/v2bx-caddy-enhanced/main/v2bx_caddy_install.sh -o v2bx_caddy_install.sh
-less v2bx_caddy_install.sh
-bash v2bx_caddy_install.sh --check && bash v2bx_caddy_install.sh
+git clone --depth 1 --branch main https://github.com/llx1233/v2bx-caddy-enhanced.git &&
+cd v2bx-caddy-enhanced &&
+bash -n v2bx_caddy_install.sh && bash v2bx_caddy_install.sh --check
 ```
 
-或克隆后执行：
+已有克隆不要重复 clone。在该仓库的 `main` 分支运行 `git pull --ff-only`，再运行上面的检查。若 pull 失败，请先解决错误，不要继续安装。
+
+检查通过后，在同一目录审阅入口和依赖脚本，再单独启动向导（需要 root）：
 
 ```bash
-git clone https://github.com/llx1233/v2bx-caddy-enhanced.git
-cd v2bx-caddy-enhanced
 bash v2bx_caddy_install.sh
 ```
+
+如果审阅时用了 `less`，看到源码和底部的 `:` 或 `(END)` 表示正在查看文件。按 `q` 返回命令行，不要把显示的源码粘贴进终端。`--check` 只检查安装依赖，不代表节点已部署。
+
+单文件模式也支持：下载 `main` 分支的 `v2bx_caddy_install.sh` 到一个新目录，从文件运行 `--check`。此模式需要能访问 GitHub Raw；下载受限时请用上面的完整仓库方式。请勿使用 `curl | bash`。
 
 ### 仅部署 Caddy 伪装站（已有 V2bX 环境）
 

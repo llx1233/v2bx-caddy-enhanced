@@ -21,6 +21,16 @@ green='\033[0;32m'
 yellow='\033[0;33m'
 plain='\033[0m'
 
+case ${1:-} in
+    ''|--check) ;;
+    *) printf '用法：bash v2bx_caddy_install.sh [--check]
+' >&2; exit 2 ;;
+esac
+if [[ -z ${BASH_SOURCE[0]:-} ]]; then
+    printf '请先下载并审阅脚本，再用 bash v2bx_caddy_install.sh 运行。
+' >&2
+    exit 2
+fi
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 REPO_RAW="https://raw.githubusercontent.com/llx1233/v2bx-caddy-enhanced/main"
 MODULE_DIR=$(mktemp -d)
@@ -34,7 +44,7 @@ prepare_modules() {
             cp -- "$SCRIPT_DIR/$path" "$dest" || return 1
         else
             curl -fSL --retry 2 --connect-timeout 10 --max-time 60 "$REPO_RAW/$path" -o "$dest" || {
-                printf '无法下载 %s，已停止安装。
+                printf '无法下载 %s，已停止安装。请按 README 克隆完整仓库后重试。
 ' "$REPO_RAW/$path" >&2
                 return 1
             }
