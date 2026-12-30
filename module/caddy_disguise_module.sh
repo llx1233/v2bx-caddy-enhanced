@@ -17,12 +17,9 @@ FALLBACK_DESC="This endpoint is currently under maintenance. Please try again la
 # ---- 安全read封装（兼容/dev/tty + stdin）----
 _caddy_safe_read() {
     local prompt="$1" var_name="$2" default="${3:-}" input
-    if [ -e /dev/tty ]; then
-        read -rp "$prompt" input </dev/tty 2>/dev/null || true
-    else
-        read -r input <&0 2>/dev/null || true
-    fi
-    eval "\$var_name=\${input:-$default}"
+    printf '%s [%s]: ' "$prompt" "$default" >/dev/tty
+    IFS= read -r input </dev/tty || { echo '输入已中断。' >&2; return 1; }
+    printf -v "$var_name" '%s' "${input:-$default}"
 }
 
 check_caddy_installed() {
@@ -41,9 +38,9 @@ install_caddy() {
         aarch64|arm64) ARCH_TAG="linux_arm64" ;;
         *) echo -e "${red}不支持架构: $ARCH${plain}"; return 1 ;;
     esac
-    URL="https://github.com/caddyserver/caddy/releases/download/${CADDY_VERSION}/caddy_${CADDY_VERSION}_${ARCH_TAG}.tar.gz"
+    URL="https://github.com/caddyserver/caddy/releases/download/${CADDY_VERSION}/caddy_${CADDY_VERSION#v}_${ARCH_TAG}.tar.gz"
     mkdir -p /tmp/_c && cd /tmp/_c
-    curl -fsSL --max-time 180 "$URL" -o c.tgz && tar -xzf c.tgz && rm -f c.tgz && chmod +x "$CADDY_BIN" || { echo -e "${red}下载失败${plain}"; return 1; }
+    curl -fsSL --max-time 180 "$URL" -o c.tgz && tar -xzf c.tgz && rm -f c.tgz && install -m 0755 caddy "$CADDY_BIN" || { echo -e "${red}下载失败${plain}"; return 1; }
     cd / && rm -rf /tmp/_c; echo -e "${green}Caddy 安装完成${plain}"; return 0
 }
 
@@ -61,6 +58,7 @@ HTMLEOF
 
 generate_caddyfile() {
     local D="$1" EP="${2:-8443}" IP="${3:-80}" CF="$4" KF="$5"
+    mkdir -p /etc/caddy
     cat > /etc/caddy/Caddyfile << CEOF
 {
     admin off

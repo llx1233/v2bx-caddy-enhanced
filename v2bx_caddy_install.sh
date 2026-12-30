@@ -4,10 +4,8 @@
 # 
 # 用法:
 #   bash v2bx_caddy_install.sh              # 交互式终端执行（推荐）
-#   curl -fsSL URL/script.sh -o tmp.sh && bash tmp.sh  # 下载后执行
-#   
-# ⚠️ 不要直接 curl ... | bash，stdin会被重定向导致read失败！
-#    如需管道模式，加 --non-interactive flag 或先下载到文件再执行。
+#   bash v2bx_caddy_install.sh --check     # 仅检查依赖，不安装
+# 请先下载并检查脚本，再从 SSH 终端运行。
 #
 # 流程:
 #   1. 检测/安装 V2bX 核心 (调用官方 install.sh)
@@ -23,73 +21,51 @@ green='\033[0;32m'
 yellow='\033[0;33m'
 plain='\033[0m'
 
-WORKDIR="/root/v2bx_caddy_setup"
-MODULE_DIR="$WORKDIR/modules"
-REPO_RAW="https://raw.githubusercontent.com/llx1233/v2bx-caddy-enhanced/master"
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+REPO_RAW="https://raw.githubusercontent.com/llx1233/v2bx-caddy-enhanced/main"
+MODULE_DIR=$(mktemp -d)
+trap 'rm -rf -- "$MODULE_DIR"' EXIT
 
-mkdir -p "$WORKDIR" "$MODULE_DIR"
-
-# ---- 检测是否支持交互模式（检查 /dev/tty 可读性）----
-detect_interactive() {
-    if [ -e /dev/tty ] && read -r -n 0 </dev/tty 2>/dev/null; then
-        INTERACTIVE=1
-    elif [ ! -t 0 ]; then
-        # stdin不是终端，尝试用/dev/tty兜底
-        if [ -e /dev/tty ]; then
-            INTERACTIVE=1
+prepare_modules() {
+    local path dest
+    for path in scripts/install.sh scripts/initconfig.sh scripts/V2bX.sh module/caddy_disguise_module.sh; do
+        dest="$MODULE_DIR/${path##*/}"
+        if [[ -f "$SCRIPT_DIR/$path" ]]; then
+            cp -- "$SCRIPT_DIR/$path" "$dest" || return 1
         else
-            INTERACTIVE=0
+            curl -fSL --retry 2 --connect-timeout 10 --max-time 60 "$REPO_RAW/$path" -o "$dest" || {
+                printf '无法下载 %s，已停止安装。
+' "$REPO_RAW/$path" >&2
+                return 1
+            }
         fi
-    else
-        INTERACTIVE=0
-    fi
+        [[ -s "$dest" ]] && bash -n "$dest" || { printf '依赖无效：%s
+' "$path" >&2; return 1; }
+    done
 }
 
-# ---- 安全read封装：优先从/dev/tty读，回退到stdin ----
-safe_read_var() {
-    local prompt="$1" var_name="$2" default="${3:-}" input
-    
-    if [ "$INTERACTIVE" = "1" ]; then
-        read -rp "$prompt" input </dev/tty 2>/dev/null || true
-    else
-        read -r input <&0 2>/dev/null || true
-    fi
-    
-    eval "\$var_name=\${input:-$default}"
-}
-
-echo -e "${green}"
-echo "╔══════════════════════════════════════════╗"
-echo "║   V2bX + Caddy 伪装站 一键部署 (增强版)   ║"
-echo "╚══════════════════════════════════════════╝"
-echo -e "$plain"
-
-detect_interactive
-
-if [ "$INTERACTIVE" = "0" ]; then
-    echo -e "${red}⚠️ 当前为非交互模式（stdin被重定向）。${plain}"
-    echo -e "${yellow}   交互式脚本需要键盘输入。请先下载到文件再执行：${plain}"
-    echo -e "${yellow}   curl -fsSL <url>/v2bx_caddy_install.sh -o /tmp/install.sh && bash /tmp/install.sh${plain}"
-    echo ""
-    read -rp "按回车继续（将使用默认配置）: " _go </dev/tty 2>/dev/null || exit 1
-fi
-
-# ---------- Step 0: 下载依赖脚本 ----------
-echo -e "${yellow}[步骤 0/4] 下载官方脚本...${plain}"
-for f in install.sh initconfig.sh V2bX.sh; do
-    curl -fsSL --max-time 60 "$REPO_RAW/$f" -o "$MODULE_DIR/$f" 2>/dev/null || {
-        echo -e "${red}下载 $f 失败，尝试从本地scripts目录复制...${plain}"
-        cp "scripts/$f" "$MODULE_DIR/$f" 2>/dev/null || true
-    }
+echo '[步骤 0/4] 准备并检查安装依赖...'
+prepare_modules || exit 1
+source "$MODULE_DIR/initconfig.sh"
+source "$MODULE_DIR/caddy_disguise_module.sh"
+for fn in generate_config_file setup_caddy_disguise; do
+    declare -F "$fn" >/dev/null || { printf '缺少配置函数：%s
+' "$fn" >&2; exit 1; }
 done
-
+if [[ ${1:-} == --check ]]; then
+    echo '依赖检查通过；未执行安装或修改服务。'
+    exit 0
+fi
+[[ $EUID == 0 ]] || { echo '请以 root 运行安装。' >&2; exit 1; }
+exec 3<>/dev/tty || { echo '安装向导需要交互终端，请在 SSH 终端中运行。' >&2; exit 1; }
 # ---------- Step 1: 安装 V2bX ----------
 echo ""
 echo -e "${yellow}[步骤 1/4] 安装/更新 V2bX 核心...${plain}"
 if [ ! -f /usr/local/V2bX/V2bX ]; then
     echo "检测到 V2bX 未安装，开始安装..."
     # 传n跳过自动配置生成（我们自己控制）
-    yes n | bash "$MODULE_DIR/install.sh" 2>&1 | tail -15
+    (cd "$MODULE_DIR" && bash ./install.sh <<< n)
+    [[ -x /usr/local/V2bX/V2bX ]] || { echo "V2bX 安装未完成" >&2; exit 1; }
 else
     echo "V2bX 已存在，跳过安装步骤"
 fi
@@ -100,18 +76,10 @@ echo -e "${yellow}[步骤 2/4] 交互式生成 V2bX 节点配置...${plain}"
 echo "(此步使用官方 initconfig.sh 逻辑，按提示填写即可)"
 echo ""
 
-source "$MODULE_DIR/initconfig.sh" 2>/dev/null || true
-generate_config_file </dev/tty 2>&1 | tee /tmp/v2bx_init.log || true
+generate_config_file <&3
 
-# ---------- Step 3: Caddy 伪装站部署 ----------
-echo ""
-echo -e "${yellow}[步骤 3/4] 部署 Caddy 伪装站...${plain}"
-source "$MODULE_DIR/caddy_disguise_module.sh" 2>/dev/null || {
-    echo -e "${red}Caddy模块加载失败！${plain}"
-    exit 1
-}
-
-setup_caddy_disguise </dev/tty 2>&1 | tee /tmp/caddy_setup.log || true
+echo '[步骤 3/4] 配置 Caddy...'
+setup_caddy_disguise <&3
 
 # ---------- Step 4: 端到端验证 ----------
 echo ""
@@ -152,5 +120,3 @@ if [ "$SERVICES_OK" = true ]; then
 else
     echo -e "${red}⚠️  部分服务异常，请检查上方错误信息${plain}"
 fi
-
-rm -rf "$MODULE_DIR"
