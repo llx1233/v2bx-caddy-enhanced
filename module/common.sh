@@ -125,16 +125,81 @@ host_has_ipv6() {
     return 0
 }
 
+# 这台机器的 V2bX 内嵌 sing-box 是否认识 outbound 里的 domain_resolver。
+# domain_resolver 是 sing-box 1.12+ 的字段（V2bX >= v0.3 左右）；旧版（如 V2bX v0.1.5 / sing-box 1.10）
+# 看到它会报 "unknown field \"domain_resolver\"" 并拒绝启动。直接查二进制里的字段名，比猜版本号可靠。
+v2bx_sing_has_domain_resolver() {
+    [ -x /usr/local/V2bX/V2bX ] || return 1
+    { strings /usr/local/V2bX/V2bX 2>/dev/null || cat /usr/local/V2bX/V2bX; } |
+        grep -q 'json:"domain_resolver' 
+    return $?
+}
+
+# 官方 initconfig.sh 只为新版 sing-box 写配置。旧版 V2bX 上要剥掉它不认识的字段：
+# 旧版的 DNS 策略只看顶层 dns.strategy，outbound 不需要（也不认）domain_resolver。
+v2bx_strip_domain_resolver() {
+    local f=/etc/V2bX/sing_origin.json
+    [ -s "$f" ] || return 0
+    grep -q '"domain_resolver"' "$f" || return 0
+    v2bx_sing_has_domain_resolver && return 0
+    cp -a "$f" "$f.bak.$(date +%Y%m%d%H%M%S)"
+    if python3 - "$f" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p, encoding="utf-8"))
+changed = False
+for ob in d.get("outbounds", []):
+    if isinstance(ob, dict) and "domain_resolver" in ob:
+        del ob["domain_resolver"]; changed = True
+if changed:
+    d.setdefault("dns", {}).setdefault("strategy", "ipv4_only")
+    json.dump(d, open(p, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
+sys.exit(0 if changed else 1)
+PY
+    then
+        info '本机 V2bX 内嵌的 sing-box 较旧，已移除它不认识的 domain_resolver 字段。'
+    fi
+    return 0
+}
+
 # VPS 没有 IPv6 出口时，把 sing_origin.json 的 DNS 策略改成 ipv4_only。
 # 官方 initconfig.sh 生成的是 prefer_ipv4：仍会解析 AAAA 并尝试 v6。
+# 用 python 改 JSON 而不是 sed：真实配置里 "strategy":"x" 和 "strategy": "x" 都有。
 v2bx_apply_ipv4_only() {
     local f=/etc/V2bX/sing_origin.json
     [ -s "$f" ] || return 0
+    v2bx_strip_domain_resolver
     host_has_ipv6 && { info '检测到 IPv6 可用，保持现有 DNS 策略。'; return 0; }
-    grep -q '"strategy": "prefer_ipv4"' "$f" || return 0
+    local supports_dr=0
+    v2bx_sing_has_domain_resolver && supports_dr=1
     cp -a "$f" "$f.bak.$(date +%Y%m%d%H%M%S)"
-    sed -i 's/"strategy": "prefer_ipv4"/"strategy": "ipv4_only"/g' "$f"
-    info '本机没有 IPv6 出口，已将 V2bX DNS 策略改为 ipv4_only（避免每次连接先等 IPv6 超时）。'
+    if python3 - "$f" "$supports_dr" <<'PY'
+import json, sys
+p, supports_dr = sys.argv[1], sys.argv[2] == "1"
+d = json.load(open(p, encoding="utf-8"))
+dns = d.setdefault("dns", {})
+if not dns.get("servers"):
+    dns["servers"] = [{"tag": "cf", "address": "1.1.1.1"}]
+tag = dns["servers"][0].get("tag", "cf")
+changed = dns.get("strategy") != "ipv4_only"
+dns["strategy"] = "ipv4_only"
+# 只有新版 sing-box 才有 outbound 级的 domain_resolver；旧版不认这个字段
+if supports_dr:
+    for ob in d.get("outbounds", []):
+        if isinstance(ob, dict) and ob.get("type") == "direct" and "domain_resolver" in ob:
+            dr = ob["domain_resolver"]
+            if dr.get("strategy") != "ipv4_only":
+                dr["strategy"] = "ipv4_only"; changed = True
+            dr.setdefault("server", tag)
+json.dump(d, open(p, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
+sys.exit(0 if changed else 1)
+PY
+    then
+        info '本机没有 IPv6 出口，已将 V2bX DNS 策略改为 ipv4_only（避免每次连接先等 IPv6 超时）。'
+    else
+        info 'DNS 策略已是 ipv4_only。'
+    fi
+    return 0
 }
 
 host_ipv4_addrs() {
