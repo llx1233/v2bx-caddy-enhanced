@@ -222,7 +222,8 @@ acme_issue_http() {  # 域名 base
     local domain=$1 base=$2 rc=0
     : >"$base/acme.log"
     acme --issue --server letsencrypt -d "$domain" -w "$base/challenge" \
-        --keylength ec-384 --cert-file "$base/cert.pem" --key-file "$base/privkey.pem" \
+        --keylength ec-384 ${ACME_ACCOUNT_EMAIL:+--accountemail "$ACME_ACCOUNT_EMAIL"} \
+        --cert-file "$base/cert.pem" --key-file "$base/privkey.pem" \
         --fullchain-file "$base/fullchain.pem" --log "$base/acme.log" || rc=$?
     [ $rc -eq 0 ] || { tail -n 12 "$base/acme.log" >&2 2>/dev/null || true; return 1; }
 }
@@ -236,7 +237,8 @@ acme_issue_dns() {  # 域名 provider base
     done
     : >"$base/acme.log"   # 每次签发只保留本次日志，诊断不会被历史错误干扰
     acme --issue --server letsencrypt -d "$domain" $(acme_dns_option "$provider") \
-        --keylength ec-384 --cert-file "$base/cert.pem" --key-file "$base/privkey.pem" \
+        --keylength ec-384 ${ACME_ACCOUNT_EMAIL:+--accountemail "$ACME_ACCOUNT_EMAIL"} \
+        --cert-file "$base/cert.pem" --key-file "$base/privkey.pem" \
         --fullchain-file "$base/fullchain.pem" --log "$base/acme.log" || rc=$?
     [ $rc -eq 0 ] || { tail -n 12 "$base/acme.log" >&2 2>/dev/null || true; return 1; }
 }
