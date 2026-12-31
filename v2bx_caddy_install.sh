@@ -129,6 +129,8 @@ else
         info '沿用现有 /etc/V2bX/config.json。'
     fi
 fi
+# 没有 IPv6 出口的机器：DNS 策略改 ipv4_only，否则每条连接先等 v6 超时
+v2bx_apply_ipv4_only
 systemctl enable V2bX >/dev/null 2>&1
 systemctl is-active V2bX >/dev/null 2>&1 || { systemctl restart V2bX; sleep 3; }
 systemctl is-active V2bX >/dev/null 2>&1 || {

@@ -76,6 +76,19 @@ bash v2bx_caddy_install.sh disguise   # 跳过 V2bX 安装，只重新配置伪�
 
 - XBoard 节点传输协议 `ws`。V2bX 端口同样来自面板的端口字段；反代目标由向导检测。
 
+## IPv4-only（无 IPv6 出口的机器）
+
+VPS 没有 IPv6 出口时，官方 `initconfig.sh` 生成的 `prefer_ipv4` 策略仍会解析 AAAA 并先尝试 IPv6，每条连接都要先等 `network is unreachable` 再回退 v4，多耗约 200ms。
+
+向导在启动 V2bX 前会检测：**有全局 IPv6 地址 + 默认 v6 路由** 才算有 IPv6；否则自动把 `/etc/V2bX/sing_origin.json` 的 `strategy` 改为 `ipv4_only`（原文件备份为 `.bak.<时间戳>`）。已有 IPv6 的机器不受影响。
+
+手动修复已有部署：
+
+```bash
+sed -i 's/"strategy": "prefer_ipv4"/"strategy": "ipv4_only"/g' /etc/V2bX/sing_origin.json
+systemctl restart V2bX
+```
+
 ## 证书
 
 - **DNS 验证**（推荐）：不需要 80 端口。支持 ali / cloudflare / dnspod / godaddy / namecheap / aws 等，凭据保存在 `/etc/v2bx-caddy/acme-dns.conf`（600）。

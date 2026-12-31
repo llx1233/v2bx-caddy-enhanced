@@ -116,7 +116,26 @@ v2bx_listen_ports() {  # V2bX 当前监听的 TCP 端口，去重、空格分隔
     return 0
 }
 
-host_has_ipv6() { [ -f /proc/net/if_inet6 ]; }
+host_has_ipv6() {
+    # 内核有 v6 栈 ≠ 有 v6 连通性。必须有全局地址 + 能路由到公网，否则 sing-box 拿到 AAAA
+    # 后每次 dial 都先撞一次 network is unreachable 再回退 v4，每条连接多等 ~200ms。
+    [ -s /proc/net/if_inet6 ] || return 1
+    ip -6 addr show scope global 2>/dev/null | grep -q inet6 || return 1
+    ip -6 route show default 2>/dev/null | grep -q '^default' || return 1
+    return 0
+}
+
+# VPS 没有 IPv6 出口时，把 sing_origin.json 的 DNS 策略改成 ipv4_only。
+# 官方 initconfig.sh 生成的是 prefer_ipv4：仍会解析 AAAA 并尝试 v6。
+v2bx_apply_ipv4_only() {
+    local f=/etc/V2bX/sing_origin.json
+    [ -s "$f" ] || return 0
+    host_has_ipv6 && { info '检测到 IPv6 可用，保持现有 DNS 策略。'; return 0; }
+    grep -q '"strategy": "prefer_ipv4"' "$f" || return 0
+    cp -a "$f" "$f.bak.$(date +%Y%m%d%H%M%S)"
+    sed -i 's/"strategy": "prefer_ipv4"/"strategy": "ipv4_only"/g' "$f"
+    info '本机没有 IPv6 出口，已将 V2bX DNS 策略改为 ipv4_only（避免每次连接先等 IPv6 超时）。'
+}
 
 host_ipv4_addrs() {
     { ip -4 -o addr show scope global 2>/dev/null || true; } | awk '{print $4}' | cut -d/ -f1
