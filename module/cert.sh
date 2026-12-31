@@ -41,10 +41,52 @@ acme_fix_account_email() {
     grep -q "^ACCOUNT_EMAIL='$ACME_ACCOUNT_EMAIL'" "$conf"
 }
 
+acme_dns_hook_file() {  # 服务商 → 插件文件名（如 cloudflare → dns_cf.sh）
+    local opt
+    opt=$(acme_dns_option "$1" 2>/dev/null)
+    echo "${opt#--dns }.sh"
+    return 0
+}
+
+# 单文件安装只包含主脚本，DNS 插件要按服务商单独下载——没有它 DNS-01 会退回
+# 「手动加 TXT」模式（用户看到的就是 Cannot find DNS API hook for: dns_cf）。
+# 插件随主脚本一起常驻 $ACME_HOME/dnsapi/，续期 cron 也靠它。
+acme_fetch_dns_hook() {  # 服务商（空 = 不需要）
+    local provider=$1 file out url size
+    [ -n "$provider" ] || return 0
+    file=$(acme_dns_hook_file "$provider")
+    [ -n "$file" ] || return 0
+    if [ -s "$ACME_HOME/dnsapi/$file" ]; then
+        info "DNS 插件已存在：$ACME_HOME/dnsapi/$file"
+        return 0
+    fi
+    mkdir -p "$ACME_HOME/dnsapi" || return 1
+    for url in \
+        "https://cdn.jsdelivr.net/gh/acmesh-official/acme.sh@master/dnsapi/$file" \
+        "https://gitee.com/neilpang/acme.sh/raw/master/dnsapi/$file" \
+        "https://raw.githubusercontent.com/acmesh-official/acme.sh/master/dnsapi/$file"; do
+        info "下载 DNS 插件 $file：$url"
+        out="$ACME_HOME/dnsapi/$file.tmp"
+        rm -f "$out"
+        if curl -fsSL --connect-timeout 15 --max-time 120 "$url" -o "$out" 2>/dev/null &&
+           { size=$(wc -c <"$out" 2>/dev/null || echo 0); [ "${size:-0}" -gt 1000 ]; } &&
+           head -n 1 "$out" 2>/dev/null | grep -q '^#!' &&
+           bash -n "$out" 2>/dev/null; then
+            mv -f "$out" "${out%.tmp}"
+            info "DNS 插件已就位：${out%.tmp}"
+            return 0
+        fi
+        warn "该源不可用。"
+    done
+    rm -f "$out" 2>/dev/null || true
+    warn "所有镜像都取不到 $file。DNS 验证将退回「手动加 TXT」模式。"
+    return 1
+}
+
 # 直接下载 acme.sh 单文件（不经过安装脚本）。acme.sh 本身就是单个 bash 脚本，
 # 放到 $ACME_HOME/acme.sh 即可用；jsdelivr / gitee 在国内网络也通，gitee 是官方镜像。
 acme_install_via_single_file() {
-    local url out="$ACME_HOME/acme.sh" size
+    local provider="$1" url out="$ACME_HOME/acme.sh" size
     mkdir -p "$ACME_HOME" || { warn "无法创建 $ACME_HOME。"; return 1; }
     for url in \
         "https://cdn.jsdelivr.net/gh/acmesh-official/acme.sh@master/acme.sh" \
@@ -73,10 +115,11 @@ CRON
     return 1
 }
 
-install_acme() {
-    local tmp
+install_acme() {  # 可选参数：DNS 服务商（决定要不要下载对应插件）
+    local provider="${1:-}" tmp
     if acme_available; then
         acme_fix_account_email
+        acme_fetch_dns_hook "$provider"
         return 0
     fi
     info '安装 acme.sh（证书工具）...'
@@ -93,6 +136,7 @@ install_acme() {
            acme_available; then
             rm -rf "$tmp"
             acme_fix_account_email
+            acme_fetch_dns_hook "$provider"
             return 0
         fi
         warn 'get.acme.sh 安装未成功，安装脚本末尾输出：'
@@ -114,6 +158,7 @@ install_acme() {
             rm -rf "$tmp"
             acme_available || return 1
             acme_fix_account_email
+            acme_fetch_dns_hook "$provider"
             return 0
         fi
         warn 'tarball 安装失败，末尾输出：'
@@ -125,8 +170,9 @@ install_acme() {
     rm -rf "$tmp"
     # 源 3-5：单文件直下（jsdelivr / gitee / raw），不依赖安装脚本和网络代理链
     info '改用镜像直接下载 acme.sh 单文件...'
-    if acme_install_via_single_file && acme_available; then
+    if acme_install_via_single_file "$provider" && acme_available; then
         acme_fix_account_email
+        acme_fetch_dns_hook "$provider"
         return 0
     fi
     warn '所有安装源都不可用。连通性测试：'
@@ -252,6 +298,9 @@ acme_explain_failure() {  # 日志路径 方式 域名
     if grep -q "You didn't specify" "$log"; then
         warn "  • acme.sh 没有收到 $mode 的凭据（环境变量为空）。"
         warn "    请更新脚本后重试；若仍出现，把这段日志贴给维护者。"
+    elif grep -q 'Cannot find DNS API hook\|TXT record manually\|Please add the TXT' "$log"; then
+        warn "  • acme.sh 缺少 DNS 服务商插件（$mode），退回了「手动加 TXT」模式。"
+        warn "    更新脚本后重试：新版本安装 acme.sh 时会连同对应插件一起下载。"
     # ---- 账号注册阶段（和 DNS 服务商无关）----
     elif grep -q 'Account registration error' "$log" && grep -q 'forbidden domain' "$log"; then
         warn "  • ACME 账号邮箱是占位地址，Let's Encrypt 拒绝注册。"
@@ -274,8 +323,8 @@ acme_explain_failure() {  # 日志路径 方式 域名
         warn "    通常是服务商同步慢；等几分钟重试，或检查域名的 NS 是否指向 $mode。"
     elif grep -qi 'error adding txt\|error adding.*record' "$log"; then
         warn "  • $mode 添加 TXT 记录失败。看上方紧邻的 Error 行，通常是凭据或权限问题。"
-    # ---- HTTP 阶段 ----
-    elif grep -qi 'http-01\|invalid response\|fetch error\|connection refused\|verify.*timeout' "$log"; then
+    # ---- HTTP 阶段（只在 HTTP 验证模式下判）----
+    elif [ "$mode" = http ] && grep -qi 'http-01\|invalid response\|fetch error\|connection refused\|verify.*timeout' "$log"; then
         warn "  • HTTP-01 验证失败：Let's Encrypt 访问不到本机 80 端口。"
         warn "    确认域名解析到本机、云防火墙/安全组放行了 80、本机 80 没被别的进程占用。"
     else
@@ -389,12 +438,13 @@ cert_install() {
         wiz_ask choice '请选择 [1-3]' 1
         case $choice in
             1)
-                install_acme || { warn 'acme.sh 安装失败，无法在线签发。可改用「使用已有证书」——那条路不需要 acme.sh。'; continue; }
                 wiz_ask provider 'DNS 服务商（ali/cloudflare/dnspod/godaddy/namecheap/…）' cloudflare
                 provider=${provider// /}
                 if [ -z "$(acme_dns_env_names "$provider")" ]; then
                     warn '暂不支持该服务商，请换一个或改用其他方式。'; continue
                 fi
+                # 先知道服务商，安装 acme.sh 时才能把对应的 DNS 插件一起装上
+                install_acme "$provider" || { warn 'acme.sh 安装失败，无法在线签发。可改用「使用已有证书」——那条路不需要 acme.sh。'; continue; }
                 for name in $(acme_dns_env_names "$provider"); do
                     help=$(acme_dns_env_help "$name")
                     [ -n "$help" ] && printf '%s\n' "$help"
@@ -412,7 +462,7 @@ cert_install() {
                 CERT_PROVIDER=$provider
                 ;;
             2)
-                install_acme || { warn 'acme.sh 安装失败，无法在线签发。可改用「使用已有证书」——那条路不需要 acme.sh。'; continue; }
+                install_acme "" || { warn 'acme.sh 安装失败，无法在线签发。可改用「使用已有证书」——那条路不需要 acme.sh。'; continue; }
                 listener=$(port_listener 80)
                 if [ -n "$listener" ]; then
                     warn "本机 80 端口正被 $listener 占用，HTTP 验证会失败。请选 DNS 验证或使用已有证书。"
