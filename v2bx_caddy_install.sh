@@ -162,27 +162,64 @@ else
     wiz_confirm '没有 Web 面板占用 80/443，使用独立 Caddy 做伪装站？' y || fail '已取消。'
 fi
 
+# ---------- 传输模式 ----------
+# tcp : vmess/vless 直接跑在 TLS 上，没有 HTTP 层。XBoard 节点的传输协议选 tcp。
+#       面板只有一个端口字段，所以 V2bX 监听端口 == 客户端连接端口。
+#       伪装站仍建在 443 做掩护，但不转发流量（TLS 流量不是 HTTP，无法按路径分流）。
+# ws  : WebSocket over TLS，由伪装站的 Web 服务按路径反代到 V2bX。
+#       需要 XBoard 节点传输协议选 ws。
+step '--- 传输模式 ---'
+echo '  1. TCP + TLS（推荐：纯 TLS 流量，无 WebSocket 升级、无 HTTP 路径特征）'
+echo '  2. WebSocket + TLS（经伪装站 Web 服务反代）'
+while :; do
+    wiz_ask TRANSPORT_CHOICE '请选择 [1-2]' 1
+    case $TRANSPORT_CHOICE in
+        1) TRANSPORT=tcp; break ;;
+        2) TRANSPORT=ws;  break ;;
+        *) warn '请输入 1 或 2。' ;;
+    esac
+done
+
 # 对外端口：面板后端默认 443（面板 Web 服务本来就监听 443），Caddy 默认 8443
-if [ "$BACKEND" = caddy ]; then
+if [ "$TRANSPORT" = tcp ]; then
+    DEFAULT_EXT=8443
+    [ -z "$L443" ] && [ "$BACKEND" = caddy ] && DEFAULT_EXT=443
+elif [ "$BACKEND" = caddy ]; then
     DEFAULT_EXT=8443
     [ -z "$L443" ] && DEFAULT_EXT=443
 else
     DEFAULT_EXT=443
 fi
 while :; do
-    wiz_ask_port EXT_PORT '客户端连接的对外端口' "$DEFAULT_EXT"
+    if [ "$TRANSPORT" = tcp ]; then
+        wiz_ask_port EXT_PORT '客户端连接端口（= XBoard 节点端口，V2bX 直接监听）' "$DEFAULT_EXT"
+    else
+        wiz_ask_port EXT_PORT '客户端连接的对外端口' "$DEFAULT_EXT"
+    fi
     # Caddy 模式下不能用 80（会挡住证书验证），443 被别的进程占了也不行
     if [ "$BACKEND" = caddy ]; then
         if [ "$EXT_PORT" = 80 ]; then
             warn 'Caddy 模式下请避开 80 端口（证书验证需要它），例如 443 或 8443。'; continue
         fi
-        if [ -n "$L443" ] && [ "$EXT_PORT" = 443 ]; then
+        if [ "$TRANSPORT" = ws ] && [ -n "$L443" ] && [ "$EXT_PORT" = 443 ]; then
             warn "443 已被 $L443 占用，请换一个端口（如 8443）。"; continue
         fi
+    fi
+    # TCP 模式：V2bX 要自己绑这个端口，不能和 Web 服务（伪装站）冲突
+    if [ "$TRANSPORT" = tcp ]; then
+        OWNER=$(port_listener "$EXT_PORT")
+        case $OWNER in
+            ''|V2bX) ;;
+            *) warn "$EXT_PORT 已被 $OWNER 占用（伪装站的 Web 服务需要它）。TCP 模式下 V2bX 直接监听此端口，请换一个，例如 8443。"; continue ;;
+        esac
     fi
     break
 done
 
+if [ "$TRANSPORT" = tcp ]; then
+    INT_PORT=$EXT_PORT     # 面板只有一个端口字段：V2bX 监听 == 客户端连接
+    EXTRA_PROXY_PATHS=''
+else
 # 内部端口：V2bX 监听端口，来自面板下发的节点配置
 case $V2BX_PORTS in
     ''|*' '*) INT_PORT='' ;;   # 未监听或多个端口，让用户填
@@ -207,15 +244,21 @@ for p in $EXTRA_PATHS; do
         *)  warn "路径 $p 已忽略（必须以 / 开头）。" ;;
     esac
 done
+fi
 
 step '--- 确认伪装站配置 ---'
 printf '  域名：%s\n' "$DISGUISE_DOMAIN"
+printf '  传输：%s\n' "$TRANSPORT"
 printf '  后端：%s\n' "$BACKEND"
 printf '  客户端连接：%s:%s\n' "$DISGUISE_DOMAIN" "$EXT_PORT"
-printf '  转发到 V2bX：127.0.0.1:%s\n' "$INT_PORT"
-printf '  代理路径：%s\n' "$(echo "${DEFAULT_PROXY_PATHS:-} ${EXTRA_PROXY_PATHS}" | tr -s ' ')"
+if [ "$TRANSPORT" = tcp ]; then
+    printf '  V2bX 直接监听 %s（TLS 终止在 V2bX；伪装站建在 443 做掩护，不转发流量）\n' "$INT_PORT"
+else
+    printf '  转发到 V2bX：127.0.0.1:%s\n' "$INT_PORT"
+    printf '  代理路径：%s\n' "$(echo "${DEFAULT_PROXY_PATHS:-} ${EXTRA_PROXY_PATHS}" | tr -s ' ')"
+fi
 case $BACKEND in
-    bt|1panel) printf '  访问 80 端口会跳转到 %s\n' "$EXT_PORT" ;;
+    bt|1panel) [ "$TRANSPORT" = ws ] && printf '  访问 80 端口会跳转到 %s\n' "$EXT_PORT" ;;
 esac
 wiz_confirm '开始部署？' y || fail '已取消，未做任何修改。'
 
@@ -226,6 +269,11 @@ if [ "$(v2bx_cert_mode)" = http ] && [ -n "$L80" ]; then
     v2bx_switch_certmode_to_self
 fi
 cert_install "$DISGUISE_DOMAIN" || fail '证书获取失败。'
+# TCP 模式：V2bX 自己做 TLS 终止，必须用 self 模式读本地证书（http 模式会去抢 80 端口做验证）
+if [ "$TRANSPORT" = tcp ]; then
+    FORCE_CERTMODE_SELF=1
+    v2bx_switch_certmode_to_self
+fi
 # V2bX 用 self 模式时读取固定路径
 if [ "$(v2bx_cert_mode)" = self ]; then
     cert_deliver "$DISGUISE_DOMAIN" /etc/V2bX/fullchain.cer /etc/V2bX/cert.key
@@ -234,12 +282,28 @@ fi
 
 # ---------- 步骤 5：建站 ----------
 printf '\n[步骤 5/6] 建站...\n'
-case $BACKEND in
-    caddy)  caddy_setup "$DISGUISE_DOMAIN" "$EXT_PORT" "$INT_PORT" ;;
-    bt)     bt_setup "$DISGUISE_DOMAIN" "$EXT_PORT" "$INT_PORT" ;;
-    1panel) op_setup "$DISGUISE_DOMAIN" "$EXT_PORT" "$INT_PORT" ;;
-    *)      fail "未知后端 $BACKEND" ;;
-esac || fail '伪装站部署失败。'
+# TCP 模式：伪装站固定在 443 做掩护（不转发），V2bX 自己在 EXT_PORT 上做 TLS
+if [ "$TRANSPORT" = tcp ]; then
+    SITE_PORT=443
+    if [ "$BACKEND" = caddy ] && [ -n "$L443" ]; then
+        # 没有 Web 面板却有别的东西占了 443：Caddy 没地方放伪装页，只能跳过伪装站
+        warn "443 已被 $L443 占用，且不是宝塔/1Panel，无法放置伪装站。V2bX 仍会在 $EXT_PORT 上提供 TLS。"
+        SITE_PORT=''
+    fi
+    if [ "$SITE_PORT" = 443 ] && [ "$EXT_PORT" = 443 ]; then
+        warn 'TCP 模式下客户端端口不能是 443（伪装站需要它）。'; fail '请重新运行并选择其他端口，例如 8443。'
+    fi
+else
+    SITE_PORT=$EXT_PORT
+fi
+if [ -n "$SITE_PORT" ]; then
+    case $BACKEND in
+        caddy)  caddy_setup "$DISGUISE_DOMAIN" "$SITE_PORT" "$INT_PORT" "$TRANSPORT" ;;
+        bt)     bt_setup "$DISGUISE_DOMAIN" "$SITE_PORT" "$INT_PORT" "$TRANSPORT" ;;
+        1panel) op_setup "$DISGUISE_DOMAIN" "$SITE_PORT" "$INT_PORT" "$TRANSPORT" ;;
+        *)      fail "未知后端 $BACKEND" ;;
+    esac || fail '伪装站部署失败。'
+fi
 
 # ---------- 步骤 6：验证 ----------
 printf '\n[步骤 6/6] 验证...\n'
@@ -255,19 +319,47 @@ check() {  # 名称 命令...
 }
 
 check 'V2bX 运行中' systemctl is-active V2bX
+if [ "$TRANSPORT" = tcp ]; then
+    # TCP 模式：V2bX 自己绑 EXT_PORT 做 TLS
+    V2BX_OWNER=$(port_listener "$EXT_PORT" | grep -c V2bX)
+    if [ "$V2BX_OWNER" -ge 1 ]; then
+        printf '  %b[通过]%b V2bX 监听 %s\n' "$green" "$plain" "$EXT_PORT"
+    else
+        printf '  %b[失败]%b V2bX 未监听 %s（XBoard 节点端口要填 %s）\n' "$red" "$plain" "$EXT_PORT" "$EXT_PORT"
+        VERIFY_OK=0
+    fi
+    # TLS 直连 V2bX：证书受信任、且不是 HTTP（空回复 = 对的）
+    if timeout 10 openssl s_client -connect "127.0.0.1:$EXT_PORT" -servername "$DISGUISE_DOMAIN" -brief </dev/null 2>/dev/null |
+            grep -qiE 'verification.*ok|ok'; then
+        printf '  %b[通过]%b V2bX TLS 握手（证书受信任）\n' "$green" "$plain"
+    else
+        printf '  %b[失败]%b V2bX TLS 握手\n' "$red" "$plain"
+        VERIFY_OK=0
+    fi
+    HTTP_REPLY=$(timeout 6 curl -sS --connect-timeout 4 -o /dev/null -w '%{http_code}' \
+        "https://${DISGUISE_DOMAIN}:${EXT_PORT}/" 2>/dev/null || true)
+    if [ -z "$HTTP_REPLY" ] || [ "$HTTP_REPLY" = 000 ]; then
+        printf '  %b[通过]%b %s 不响应 HTTP（纯 TLS，无 HTTP 特征）\n' "$green" "$plain" "$EXT_PORT"
+    else
+        printf '  %b[失败]%b %s 响应了 HTTP（%s），协议可能仍是 ws\n' "$red" "$plain" "$EXT_PORT" "$HTTP_REPLY"
+        VERIFY_OK=0
+    fi
+fi
+if [ -n "$SITE_PORT" ]; then
 case $BACKEND in
     caddy)  check 'Caddy 运行中' systemctl is-active caddy ;;
-    bt)     WEB_LISTENER=$(port_listener "$EXT_PORT")
+    bt)     WEB_LISTENER=$(port_listener "$SITE_PORT")
             case $WEB_LISTENER in
-                *nginx*) printf '  %b[通过]%b Nginx 监听对外端口\n' "$green" "$plain" ;;
-                *) printf '  %b[失败]%b Nginx 监听对外端口（实际：%s）\n' "$red" "$plain" "${WEB_LISTENER:-无}"; VERIFY_OK=0 ;;
+                *nginx*) printf '  %b[通过]%b Nginx 监听伪装站端口\n' "$green" "$plain" ;;
+                *) printf '  %b[失败]%b Nginx 监听伪装站端口（实际：%s）\n' "$red" "$plain" "${WEB_LISTENER:-无}"; VERIFY_OK=0 ;;
             esac ;;
-    1panel) WEB_LISTENER=$(port_listener "$EXT_PORT")
+    1panel) WEB_LISTENER=$(port_listener "$SITE_PORT")
             case $WEB_LISTENER in
-                *nginx*|*openresty*) printf '  %b[通过]%b OpenResty 监听对外端口\n' "$green" "$plain" ;;
-                *) printf '  %b[失败]%b OpenResty 监听对外端口（实际：%s）\n' "$red" "$plain" "${WEB_LISTENER:-无}"; VERIFY_OK=0 ;;
+                *nginx*|*openresty*) printf '  %b[通过]%b OpenResty 监听伪装站端口\n' "$green" "$plain" ;;
+                *) printf '  %b[失败]%b OpenResty 监听伪装站端口（实际：%s）\n' "$red" "$plain" "${WEB_LISTENER:-无}"; VERIFY_OK=0 ;;
             esac ;;
 esac
+fi
 check '证书与域名匹配' cert_matches_domain "$CERT_HOME/$DISGUISE_DOMAIN/fullchain.pem" "$DISGUISE_DOMAIN"
 # 证书链：只验证 fullchain 内部「服务器证书 → 中间证书」能接上，不去网络取根证书。
 # openssl verify -untrusted 会尝试联网补全链并长时间挂起，所以加超时并禁用 AIA。
@@ -288,21 +380,17 @@ else
     printf '  %b[失败]%b 证书链不完整（fullchain 里应包含服务器证书 + 中间证书）\n' "$red" "$plain"
     VERIFY_OK=0
 fi
+if [ -n "$SITE_PORT" ]; then
 # 不加 -k：客户端必须信任证书。先走本机回环，排除 DNS / 云防火墙的影响
 HTTPS_CODE=$(curl -sS --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code}' \
-    --resolve "${DISGUISE_DOMAIN}:${EXT_PORT}:127.0.0.1" \
-    "https://${DISGUISE_DOMAIN}:${EXT_PORT}/" 2>/dev/null || true)
+    --resolve "${DISGUISE_DOMAIN}:${SITE_PORT}:127.0.0.1" \
+    "https://${DISGUISE_DOMAIN}:${SITE_PORT}/" 2>/dev/null || true)
 if [ "$HTTPS_CODE" = 200 ]; then
     printf '  %b[通过]%b 伪装页返回 200\n' "$green" "$plain"
 else
     printf '  %b[失败]%b 伪装页返回 %s（需要 200）\n' "$red" "$plain" "${HTTPS_CODE:-无响应}"
     VERIFY_OK=0
 fi
-if timeout 10 openssl s_client -connect "127.0.0.1:$EXT_PORT" -servername "$DISGUISE_DOMAIN" -brief </dev/null >/dev/null 2>&1; then
-    printf '  %b[通过]%b TLS 握手\n' "$green" "$plain"
-else
-    printf '  %b[失败]%b TLS 握手\n' "$red" "$plain"
-    VERIFY_OK=0
 fi
 
 printf '\n'
@@ -313,7 +401,12 @@ else
 fi
 printf '\n客户端节点参数（在 XBoard 节点里填写）：\n'
 printf '  地址：%s    端口：%s\n' "$DISGUISE_DOMAIN" "$EXT_PORT"
-printf '  TLS：开启    SNI：%s    传输：ws\n' "$DISGUISE_DOMAIN"
-printf '  服务端监听端口：%s（V2bX 实际监听的端口）\n' "$INT_PORT"
-[ -n "${EXTRA_PROXY_PATHS// /}" ] && printf '  自定义路径：%s\n' "$EXTRA_PROXY_PATHS"
-printf '\n如果 XBoard 节点端口不是 %s，改成它后重启：systemctl restart V2bX\n' "$INT_PORT"
+printf '  TLS：开启    SNI：%s    传输：%s\n' "$DISGUISE_DOMAIN" "$TRANSPORT"
+if [ "$TRANSPORT" = tcp ]; then
+    printf '  V2bX 直接监听 %s，节点端口填 %s（两者相同）\n' "$INT_PORT" "$INT_PORT"
+    printf '  伪装站在 443（https://%s/），不转发流量\n' "$DISGUISE_DOMAIN"
+else
+    printf '  服务端监听端口：%s（V2bX 实际监听的端口）\n' "$INT_PORT"
+    [ -n "${EXTRA_PROXY_PATHS// /}" ] && printf '  自定义路径：%s\n' "$EXTRA_PROXY_PATHS"
+    printf '\n如果 XBoard 节点端口不是 %s，改成它后重启：systemctl restart V2bX\n' "$INT_PORT"
+fi

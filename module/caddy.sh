@@ -53,12 +53,18 @@ UNIT
     systemctl daemon-reload
 }
 
-# caddy_generate 域名 对外端口 内部端口 [额外反代路径，空格分隔]
+# caddy_generate 域名 站点端口 内部端口 传输模式 [额外反代路径，空格分隔]
+# transport=tcp：只放伪装页，不反代（V2bX 自己在另一个端口做 TLS）
+# transport=ws ：伪装页 + 按路径反代到 V2bX
 caddy_generate() {
-    local domain=$1 ext_port=$2 int_port=$3 extra_paths=${4:-} matcher
-    # 路径列表：常见协议路径 + 用户在面板里自定义的路径
-    matcher='/ws* /xray* /vless* /vmess* /trojan* /hysteria* /grpc*'
-    [ -n "$extra_paths" ] && matcher="$matcher $extra_paths"
+    local domain=$1 ext_port=$2 int_port=$3 transport=${4:-ws} extra_paths=${5:-} matcher proxy_block=''
+    if [ "$transport" = ws ]; then
+        matcher='/ws* /xray* /vless* /vmess* /trojan* /hysteria* /grpc*'
+        [ -n "$extra_paths" ] && matcher="$matcher $extra_paths"
+        proxy_block="	# 代理协议路径 → V2bX
+	@proxy path ${matcher}
+	reverse_proxy @proxy 127.0.0.1:${int_port}"
+    fi
     mkdir -p "$CADDY_TLS_DIR" "$CADDY_WEB_ROOT"
     write_disguise_page "$CADDY_WEB_ROOT"
     cat >"$CADDYFILE" <<EOF
@@ -71,9 +77,7 @@ caddy_generate() {
 ${domain}:${ext_port} {
 	tls ${CADDY_TLS_DIR}/${domain}.crt ${CADDY_TLS_DIR}/${domain}.key
 
-	# 代理协议路径 → V2bX
-	@proxy path ${matcher}
-	reverse_proxy @proxy 127.0.0.1:${int_port}
+${proxy_block}
 
 	# 其余请求 → 伪装页
 	root * ${CADDY_WEB_ROOT}
@@ -99,17 +103,21 @@ caddy_show_logs() { journalctl -u caddy -n 20 --no-pager >&2; }
 
 # caddy_setup 域名 对外端口 内部端口 → 0
 caddy_setup() {
-    local domain=$1 ext_port=$2 int_port=$3
+    local domain=$1 ext_port=$2 int_port=$3 transport=${4:-ws}
     step '--- 配置 Caddy 伪装站 ---'
     caddy_install || die 'Caddy 安装失败。'
     caddy_write_systemd
     mkdir -p "$CADDY_TLS_DIR"
     cert_deliver "$domain" "$CADDY_TLS_DIR/$domain.crt" "$CADDY_TLS_DIR/$domain.key"
-    caddy_generate "$domain" "$ext_port" "$int_port" "${EXTRA_PROXY_PATHS:-}" ||
+    caddy_generate "$domain" "$ext_port" "$int_port" "$transport" "${EXTRA_PROXY_PATHS:-}" ||
         die 'Caddyfile 校验失败。'
     if ! caddy_apply; then
         caddy_show_logs
         die 'Caddy 启动失败。常见原因：对外端口被占用、证书与私钥不匹配。'
     fi
-    info "Caddy 已启动：https://${domain}:${ext_port} → 127.0.0.1:${int_port}"
+    if [ "$transport" = tcp ]; then
+        info "Caddy 已启动：https://${domain}:${ext_port}（伪装页；V2bX 在 ${int_port} 直接提供 TLS）"
+    else
+        info "Caddy 已启动：https://${domain}:${ext_port} → 127.0.0.1:${int_port}"
+    fi
 }

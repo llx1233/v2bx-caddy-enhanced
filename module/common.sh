@@ -93,16 +93,19 @@ port_listener() {  # 端口 → "进程名"（如 nginx / V2bX）；无监听时
 }
 
 v2bx_cert_mode() {  # config.json 里第一个 CertMode
-    awk 'match($0, /"CertMode"[ \t]*:[ \t]*"[a-z]+"/) {
-        s = substr($0, RSTART, RLENGTH); sub(/^.*"/, "", s); print s; exit }' \
-        /etc/V2bX/config.json 2>/dev/null
+    # 取冒号后引号里的值。注意 awk 里 \t 不是 tab，用 [[:space:]]
+    awk 'match($0, /"CertMode"[[:space:]]*:[[:space:]]*"[a-z]+"/) {
+        s = substr($0, RSTART, RLENGTH)
+        sub(/^.*:[[:space:]]*"/, "", s); sub(/"$/, "", s)
+        print s; exit }' /etc/V2bX/config.json 2>/dev/null
     return 0
 }
 
 config_cert_domain() {  # config.json 里第一个 CertDomain
-    awk 'match($0, /"CertDomain"[ \t]*:[ \t]*"[^"]+"/) {
-        s = substr($0, RSTART, RLENGTH); sub(/^.*"/, "", s); print s; exit }' \
-        /etc/V2bX/config.json 2>/dev/null
+    awk 'match($0, /"CertDomain"[[:space:]]*:[[:space:]]*"[^"]+"/) {
+        s = substr($0, RSTART, RLENGTH)
+        sub(/^.*:[[:space:]]*"/, "", s); sub(/"$/, "", s)
+        print s; exit }' /etc/V2bX/config.json 2>/dev/null
     return 0
 }
 
@@ -160,14 +163,20 @@ cert_matches_domain() {  # 证书文件 域名
 v2bx_switch_certmode_to_self() {
     local mode backup
     mode=$(v2bx_cert_mode)
-    [ "$mode" = http ] || return 0
-    warn 'V2bX 证书模式为 http，但 80 端口已被占用：HTTP-01 验证会失败并反复重试，可能触发 Let’s Encrypt 限流。'
+    [ "$mode" = self ] && return 0
+    if [ "$mode" = http ]; then
+        warn 'V2bX 证书模式为 http，但 80 端口已被占用：HTTP-01 验证会失败并反复重试，可能触发 Let’s Encrypt 限流。'
+    elif [ -n "$FORCE_CERTMODE_SELF" ]; then
+        warn "V2bX 证书模式为 ${mode:-none}；TCP 模式下 V2bX 自己做 TLS，需要改为 self 读取本地证书。"
+    else
+        return 0
+    fi
     wiz_confirm '把 /etc/V2bX/config.json 中的 CertMode 改为 self，改用本向导签发的证书文件？' y ||
         die '已取消。请自行调整证书模式后再运行。'
     backup="/etc/V2bX/config.json.bak.$(date +%Y%m%d%H%M%S)"
     cp -a /etc/V2bX/config.json "$backup" || die '备份 config.json 失败。'
-    sed -i 's/"CertMode"[[:space:]]*:[[:space:]]*"http"/"CertMode": "self"/g' /etc/V2bX/config.json
-    if [ "$(v2bx_cert_mode)" = http ]; then
+    sed -i 's/"CertMode"[[:space:]]*:[[:space:]]*"[a-z]*"/"CertMode": "self"/g' /etc/V2bX/config.json
+    if [ "$(v2bx_cert_mode)" != self ]; then
         die "修改 CertMode 失败，原文件备份在 $backup。"
     fi
     info "已改为 self（备份：$backup），重启 V2bX..."

@@ -104,7 +104,7 @@ bt_create_site() {
 # bt_write_site_config 域名 对外端口 内部端口
 # 重写站点的 nginx 配置：80 跳转到对外端口、对外端口做 TLS + 反代 + 伪装页。
 bt_write_site_config() {
-    local domain=$1 ext_port=$2 int_port=$3 conf="$BT_VHOST/$domain.conf" backup
+    local domain=$1 ext_port=$2 int_port=$3 transport=${4:-ws} conf="$BT_VHOST/$domain.conf" backup proxy_block=""
     [ -f "$conf" ] || { warn "找不到站点配置 $conf"; return 1; }
     backup="$conf.v2bx-bak.$(date +%Y%m%d%H%M%S)"
     cp -a "$conf" "$backup"
@@ -112,6 +112,7 @@ bt_write_site_config() {
     mkdir -p "$cert_dir" "$BT_WWWROOT/$domain"
     write_disguise_page "$BT_WWWROOT/$domain"
     chown -R www:www "$BT_WWWROOT/$domain" 2>/dev/null || true
+    [ "$transport" = ws ] && proxy_block=$(proxy_locations "$int_port" $(all_proxy_paths))
     {
         cat <<EOF
 # 由 v2bx-caddy-enhanced 生成（原配置备份：$(basename "$backup")）
@@ -147,7 +148,7 @@ server {
     add_header X-Content-Type-Options nosniff;
     add_header X-Frame-Options SAMEORIGIN;
 
-$(proxy_locations "$int_port" $(all_proxy_paths))
+${proxy_block}
 
     location / {
         try_files \$uri \$uri/ /index.html;
@@ -176,21 +177,25 @@ bt_apply() {
 
 # bt_setup 域名 对外端口 内部端口 → 0
 bt_setup() {
-    local domain=$1 ext_port=$2 int_port=$3
+    local domain=$1 ext_port=$2 int_port=$3 transport=${4:-ws}
     step '--- 配置宝塔站点 ---'
     info '检测到宝塔面板，将复用面板的 Nginx 做伪装站。'
     bt_create_site "$domain" || die '无法在宝塔中新建站点。可以在面板里手动新建一个绑定该域名的纯静态站点后重试。'
     cert_deliver "$domain" "$BT_CERT_DIR/$domain/fullchain.pem" "$BT_CERT_DIR/$domain/privkey.pem"
     chown www:www "$BT_CERT_DIR/$domain/"*.pem 2>/dev/null || true
-    bt_write_site_config "$domain" "$ext_port" "$int_port" || die '写入宝塔站点配置失败。'
-    bt_apply "$ext_port" || { "$BT_NGINX" -t 2>&1 | tail -n 5 >&2; die 'Nginx 重载失败或未监听对外端口。'; }
+    bt_write_site_config "$domain" "$ext_port" "$int_port" "$transport" || die '写入宝塔站点配置失败。'
+    bt_apply "$ext_port" || { "$BT_NGINX" -t 2>&1 | tail -n 5 >&2; die 'Nginx 重载失败或未监听站点端口。'; }
     # 面板防火墙放行对外端口
     if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
         firewall-cmd --permanent --add-port="${ext_port}/tcp" >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1 || true
     elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
         ufw allow "${ext_port}/tcp" >/dev/null 2>&1 || true
     fi
-    info "宝塔站点已生效：https://${domain}:${ext_port} → 127.0.0.1:${int_port}"
+    if [ "$transport" = tcp ]; then
+        info "宝塔站点已生效：https://${domain}:${ext_port}（伪装页；V2bX 在 ${int_port} 直接提供 TLS）"
+    else
+        info "宝塔站点已生效：https://${domain}:${ext_port} → 127.0.0.1:${int_port}"
+    fi
 }
 
 # ---- 1Panel ----
@@ -240,7 +245,7 @@ op_reload() {
 # op_setup 域名 对外端口 内部端口 → 0
 # 1Panel 的站点目录约定：www/sites/<站点名>/index/ 放网页，conf.d/<站点名>.conf 放配置。
 op_setup() {
-    local domain=$1 ext_port=$2 int_port=$3 site_dir conf conf_d index_dir
+    local domain=$1 ext_port=$2 int_port=$3 transport=${4:-ws} site_dir conf conf_d index_dir proxy_block=""
     step '--- 配置 1Panel 站点 ---'
     info '检测到 1Panel，将复用它的 OpenResty 做伪装站。'
     site_dir="$OP_WWWROOT/$domain"
@@ -253,6 +258,7 @@ op_setup() {
     chmod -R 755 "$site_dir" 2>/dev/null || true
     cert_deliver "$domain" "$OP_OPENRESTY_CONF/certs/$domain/fullchain.pem" "$OP_OPENRESTY_CONF/certs/$domain/privkey.pem"
     [ -f "$conf" ] && cp -a "$conf" "$conf.v2bx-bak.$(date +%Y%m%d%H%M%S)"
+    [ "$transport" = ws ] && proxy_block=$(proxy_locations "$int_port" $(all_proxy_paths))
     {
         cat <<EOF
 # 由 v2bx-caddy-enhanced 生成
@@ -279,7 +285,7 @@ server {
     index index.html;
     server_tokens off;
 
-$(proxy_locations "$int_port" $(all_proxy_paths))
+${proxy_block}
 
     location / {
         try_files \$uri \$uri/ /index.html;
@@ -303,5 +309,9 @@ EOF
     elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
         firewall-cmd --permanent --add-port="${ext_port}/tcp" >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1 || true
     fi
-    info "1Panel 站点已生效：https://${domain}:${ext_port} → 127.0.0.1:${int_port}"
+    if [ "$transport" = tcp ]; then
+        info "1Panel 站点已生效：https://${domain}:${ext_port}（伪装页；V2bX 在 ${int_port} 直接提供 TLS）"
+    else
+        info "1Panel 站点已生效：https://${domain}:${ext_port} → 127.0.0.1:${int_port}"
+    fi
 }
