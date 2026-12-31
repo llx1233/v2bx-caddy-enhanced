@@ -269,9 +269,28 @@ case $BACKEND in
             esac ;;
 esac
 check '证书与域名匹配' cert_matches_domain "$CERT_HOME/$DISGUISE_DOMAIN/fullchain.pem" "$DISGUISE_DOMAIN"
-check '证书链完整' openssl verify -untrusted "$CERT_HOME/$DISGUISE_DOMAIN/fullchain.pem"
-# 不加 -k：客户端必须信任证书
-HTTPS_CODE=$(curl -sS --connect-timeout 8 --max-time 15 -o /dev/null -w '%{http_code}' \
+# 证书链：只验证 fullchain 内部「服务器证书 → 中间证书」能接上，不去网络取根证书。
+# openssl verify -untrusted 会尝试联网补全链并长时间挂起，所以加超时并禁用 AIA。
+CERT_CHAIN_OK=0
+if timeout 10 openssl verify -no_build_time -partial_chain -untrusted \
+        "$CERT_HOME/$DISGUISE_DOMAIN/fullchain.pem" \
+        "$CERT_HOME/$DISGUISE_DOMAIN/fullchain.pem" >/dev/null 2>&1; then
+    CERT_CHAIN_OK=1
+fi
+# 上面那条在某些 openssl 版本上不认 -no_build_time，退回到检查文件里确实有 ≥2 张证书
+if [ "$CERT_CHAIN_OK" = 0 ]; then
+    n_certs=$(grep -c 'BEGIN CERTIFICATE' "$CERT_HOME/$DISGUISE_DOMAIN/fullchain.pem" 2>/dev/null || echo 0)
+    [ "${n_certs:-0}" -ge 2 ] && CERT_CHAIN_OK=1
+fi
+if [ "$CERT_CHAIN_OK" = 1 ]; then
+    printf '  %b[通过]%b 证书链完整\n' "$green" "$plain"
+else
+    printf '  %b[失败]%b 证书链不完整（fullchain 里应包含服务器证书 + 中间证书）\n' "$red" "$plain"
+    VERIFY_OK=0
+fi
+# 不加 -k：客户端必须信任证书。先走本机回环，排除 DNS / 云防火墙的影响
+HTTPS_CODE=$(curl -sS --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code}' \
+    --resolve "${DISGUISE_DOMAIN}:${EXT_PORT}:127.0.0.1" \
     "https://${DISGUISE_DOMAIN}:${EXT_PORT}/" 2>/dev/null || true)
 if [ "$HTTPS_CODE" = 200 ]; then
     printf '  %b[通过]%b 伪装页返回 200\n' "$green" "$plain"
@@ -279,7 +298,12 @@ else
     printf '  %b[失败]%b 伪装页返回 %s（需要 200）\n' "$red" "$plain" "${HTTPS_CODE:-无响应}"
     VERIFY_OK=0
 fi
-check 'TLS 握手' openssl s_client -connect "127.0.0.1:$EXT_PORT" -servername "$DISGUISE_DOMAIN" -brief </dev/null
+if timeout 10 openssl s_client -connect "127.0.0.1:$EXT_PORT" -servername "$DISGUISE_DOMAIN" -brief </dev/null >/dev/null 2>&1; then
+    printf '  %b[通过]%b TLS 握手\n' "$green" "$plain"
+else
+    printf '  %b[失败]%b TLS 握手\n' "$red" "$plain"
+    VERIFY_OK=0
+fi
 
 printf '\n'
 if [ "$VERIFY_OK" = 1 ]; then

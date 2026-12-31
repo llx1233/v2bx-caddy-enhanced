@@ -135,6 +135,7 @@ acme_dns_option() {
 
 acme_issue_http() {  # 域名 base
     local domain=$1 base=$2 rc=0
+    : >"$base/acme.log"
     acme --issue --server letsencrypt -d "$domain" -w "$base/challenge" \
         --keylength ec-384 --cert-file "$base/cert.pem" --key-file "$base/privkey.pem" \
         --fullchain-file "$base/fullchain.pem" --log "$base/acme.log" || rc=$?
@@ -144,8 +145,11 @@ acme_issue_http() {  # 域名 base
 acme_issue_dns() {  # 域名 provider base
     local domain=$1 provider=$2 base=$3 rc=0 name
     for name in $(acme_dns_env_names "$provider"); do
-        [ -n "${!name:-}" ] || { warn "缺少环境变量 $name。"; return 1; }
+        [ -n "${!name:-}" ] || { warn "缺少凭据 $name。"; return 1; }
+        # acme.sh 是独立进程，只认环境变量；wiz_ask 读进来的是普通 shell 变量，必须 export
+        export "$name=${!name}"
     done
+    : >"$base/acme.log"   # 每次签发只保留本次日志，诊断不会被历史错误干扰
     acme --issue --server letsencrypt -d "$domain" $(acme_dns_option "$provider") \
         --keylength ec-384 --cert-file "$base/cert.pem" --key-file "$base/privkey.pem" \
         --fullchain-file "$base/fullchain.pem" --log "$base/acme.log" || rc=$?
@@ -155,28 +159,40 @@ acme_issue_dns() {  # 域名 provider base
 # 读 acme.log 里的关键字，给出对应的原因和处理办法。日志本身已经在签发函数里 tail 过了。
 acme_explain_failure() {  # 日志路径 方式 域名
     local log=$1 mode=$2 domain=$3
-    [ -f "$log" ] || { warn '签发失败，且没有找到日志。请换一种方式或稍后重试。'; return 0; }
+    [ -s "$log" ] || { warn '签发失败，且没有生成日志。请换一种方式或稍后重试。'; return 0; }
     warn "签发失败。原因："
-    if grep -q 'forbidden domain' "$log"; then
-        warn "  • ACME 账号邮箱是占位地址（如 example.com），Let's Encrypt 拒绝注册。"
-        warn '    重新运行向导会自动修正 /root/.acme.sh/account.conf 里的邮箱。'
-    elif grep -q 'rateLimit\|too many failed\|429' "$log"; then
+    # 最具体的先判：凭据根本没传到 acme.sh（环境变量为空）
+    if grep -q "You didn't specify" "$log"; then
+        warn "  • acme.sh 没有收到 $mode 的凭据（环境变量为空）。"
+        warn "    请更新脚本后重试；若仍出现，把这段日志贴给维护者。"
+    # ---- 账号注册阶段（和 DNS 服务商无关）----
+    elif grep -q 'Account registration error' "$log" && grep -q 'forbidden domain' "$log"; then
+        warn "  • ACME 账号邮箱是占位地址，Let's Encrypt 拒绝注册。"
+        warn "    重新运行向导会自动修正 /root/.acme.sh/account.conf 里的邮箱。"
+    elif grep -q 'Account registration error' "$log"; then
+        warn "  • 向 Let's Encrypt 注册账号失败（不是 DNS 服务商的问题）。"
+        warn "    看上方 Account registration error 的 detail；常见是邮箱无效或网络不通。"
+    elif grep -q 'rateLimit\|too many failed\|"status": 429' "$log"; then
         warn "  • 触发了 Let's Encrypt 的频率限制（之前失败次数太多）。"
         warn "    日志里有 retry after 时间，等过了那个时间再试；或先选「使用已有证书」。"
-    elif grep -qi 'invalid token\|unauthorized\|invalid_api_key\|authorization\|authentication' "$log"; then
-        warn "  • DNS 服务商拒绝了请求：$mode 的凭据无效或没有权限。"
-        warn '    检查 Token 是否复制完整、是否有 Zone:DNS:Edit 权限、域名是否在该账号下。'
-    elif grep -qi 'domain not found\|no zone\|Zone.*not.*found\|is not found' "$log"; then
-        warn "  • 服务商账号下找不到域名 $domain 的区域（Zone）。"
+    # ---- DNS 服务商阶段 ----
+    elif grep -qi 'invalid token\|unauthorized\|invalid_api_key\|authentication\|permission\|not authorized' "$log"; then
+        warn "  • $mode 拒绝了请求：凭据无效或没有权限。"
+        warn "    检查 Token 是否复制完整、是否有 Zone:DNS:Edit 权限、域名是否在该账号下。"
+    elif grep -qi 'domain not found\|no zone\|zone.*not.*found\|unknown domain' "$log"; then
+        warn "  • $mode 账号下找不到 $domain 所属的区域（Zone）。"
         warn "    确认 $domain 的 DNS 托管在 $mode，且 Token 的 Zone Resources 包含它。"
     elif grep -qi 'dns check failed\|propagat\|txt record.*not\|cannot verify' "$log"; then
         warn "  • TXT 记录没有在全球 DNS 生效，Let's Encrypt 验证不到。"
-        warn '    通常是刚改过 DNS 或服务商同步慢；等几分钟重试，或检查域名的 NS 是否指向该服务商。'
-    elif grep -q 'http-01\|Invalid response\|Fetch error\|Connection refused\|Timeout' "$log"; then
+        warn "    通常是服务商同步慢；等几分钟重试，或检查域名的 NS 是否指向 $mode。"
+    elif grep -qi 'error adding txt\|error adding.*record' "$log"; then
+        warn "  • $mode 添加 TXT 记录失败。看上方紧邻的 Error 行，通常是凭据或权限问题。"
+    # ---- HTTP 阶段 ----
+    elif grep -qi 'http-01\|invalid response\|fetch error\|connection refused\|verify.*timeout' "$log"; then
         warn "  • HTTP-01 验证失败：Let's Encrypt 访问不到本机 80 端口。"
-        warn '    确认域名解析到本机、云防火墙/安全组放行了 80、本机 80 没被别的进程占用。'
+        warn "    确认域名解析到本机、云防火墙/安全组放行了 80、本机 80 没被别的进程占用。"
     else
-        warn "  • 未识别的错误，完整日志：$log"
+        warn "  • 未识别的错误。完整日志：$log"
         warn "    把最后一条 [ERROR] 行贴出来即可定位。"
     fi
 }
@@ -358,17 +374,24 @@ cert_install() {
         return 0
     fi
 
-    # DNS 验证的凭据写入 acme.sh 配置，续期时才能继续通过 DNS 验证
+    # DNS 验证的凭据：acme.sh 签发时会自动把 provider 的环境变量写进它自己的域名配置
+    # （~/.acme.sh/<域名>_ecc/<域名>.conf），续期 cron 从那里读。这里核对一下确实存上了非空值，
+    # 否则 60 天后续期会静默失败。
     if [ -n "$CERT_PROVIDER" ]; then
-        umask 077
-        {
-            echo "CERT_PROVIDER=$CERT_PROVIDER"
-            for name in $(acme_dns_env_names "$CERT_PROVIDER"); do
-                printf '%s=%q\n' "$name" "${!name}"
-            done
-        } >"$STATE_DIR/acme-dns.conf"
-        umask 022
-        info 'DNS 凭据已保存到 /etc/v2bx-caddy/acme-dns.conf（仅 root 可读）。'
+        local conf_saved=1 name
+        for name in $(acme_dns_env_names "$CERT_PROVIDER"); do
+            if ! grep -q "^${name}='.\+'" "$ACME_HOME/$domain""_ecc/$domain.conf" 2>/dev/null; then
+                conf_saved=0
+            fi
+        done
+        if [ "$conf_saved" = 1 ]; then
+            info "已保存 $CERT_PROVIDER 凭据到 acme.sh，续期时会自动使用。"
+        else
+            local first_env
+            first_env=$(acme_dns_env_names "$CERT_PROVIDER" | head -n1)
+            warn "acme.sh 没有保存 $CERT_PROVIDER 的凭据，自动续期会失败。"
+            warn "    手动修复：编辑 $ACME_HOME/${domain}_ecc/${domain}.conf，确认 $first_env='…' 非空。"
+        fi
     fi
 
     if ! acme --install-cert -d "$domain" --ecc \
