@@ -41,6 +41,38 @@ acme_fix_account_email() {
     grep -q "^ACCOUNT_EMAIL='$ACME_ACCOUNT_EMAIL'" "$conf"
 }
 
+# 直接下载 acme.sh 单文件（不经过安装脚本）。acme.sh 本身就是单个 bash 脚本，
+# 放到 $ACME_HOME/acme.sh 即可用；jsdelivr / gitee 在国内网络也通，gitee 是官方镜像。
+acme_install_via_single_file() {
+    local url out="$ACME_HOME/acme.sh" size
+    mkdir -p "$ACME_HOME" || { warn "无法创建 $ACME_HOME。"; return 1; }
+    for url in \
+        "https://cdn.jsdelivr.net/gh/acmesh-official/acme.sh@master/acme.sh" \
+        "https://gitee.com/neilpang/acme.sh/raw/master/acme.sh" \
+        "https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh"; do
+        info "尝试直接下载 acme.sh：$url"
+        rm -f "$out.tmp"
+        if curl -fsSL --connect-timeout 15 --max-time 240 "$url" -o "$out.tmp" 2>/dev/null &&
+           { size=$(wc -c <"$out.tmp" 2>/dev/null || echo 0); [ "${size:-0}" -gt 100000 ]; } &&
+           head -n 1 "$out.tmp" 2>/dev/null | grep -q '^#!' &&
+           bash -n "$out.tmp" 2>/dev/null; then
+            mv -f "$out.tmp" "$out"
+            chmod +x "$out"
+            info "acme.sh 已就位：$out"
+            # 不依赖 acme.sh 自带安装器的续期：直接写 cron
+            cat >/etc/cron.d/v2bx-acme-renew <<CRON
+# 由 v2bx-caddy-enhanced 管理：acme.sh 续期（证书更新后经 reload 钩子同步）
+23 3 * * * root $out --cron --home "$ACME_HOME" >/dev/null 2>&1
+CRON
+            chmod 644 /etc/cron.d/v2bx-acme-renew
+            return 0
+        fi
+        warn "该源不可用或内容无效。"
+    done
+    rm -f "$out.tmp"
+    return 1
+}
+
 install_acme() {
     local tmp
     if acme_available; then
@@ -48,7 +80,12 @@ install_acme() {
         return 0
     fi
     info '安装 acme.sh（证书工具）...'
-    tmp=$(mktemp -d) || return 1
+    tmp=$(mktemp -d 2>/dev/null) || tmp=$(mktemp -d -p "$STATE_DIR" 2>/dev/null)
+    if [ -z "$tmp" ]; then
+        warn '创建临时目录失败（磁盘满了？）：'
+        df -h /tmp /root 2>/dev/null | sed 's/^/  /' >&2
+        return 1
+    fi
     # 源 1：get.acme.sh 官方安装脚本
     if curl -fsSL --connect-timeout 15 --max-time 180 https://get.acme.sh -o "$tmp/get.sh" 2>"$tmp/err1"; then
         # 用域名拼一个账号邮箱；Let's Encrypt 不接受 example.com 这类占位地址
@@ -86,13 +123,23 @@ install_acme() {
         tail -n 2 "$tmp/err2" >&2 2>/dev/null || true
     fi
     rm -rf "$tmp"
-    warn '两个安装源都不可用。常见原因：服务器到 get.acme.sh / github.com 的网络不通。'
+    # 源 3-5：单文件直下（jsdelivr / gitee / raw），不依赖安装脚本和网络代理链
+    info '改用镜像直接下载 acme.sh 单文件...'
+    if acme_install_via_single_file && acme_available; then
+        acme_fix_account_email
+        return 0
+    fi
+    warn '所有安装源都不可用。连通性测试：'
+    curl -sS --connect-timeout 8 --max-time 15 -o /dev/null \
+        -w '  get.acme.sh → HTTP %{http_code}\n' https://get.acme.sh 2>&1 | tail -n 1 || true
+    curl -sS --connect-timeout 8 --max-time 15 -o /dev/null \
+        -w '  codeload.github.com → HTTP %{http_code}\n' \
+        https://codeload.github.com/acmesh-official/acme.sh/tar.gz/refs/heads/master 2>&1 | tail -n 1 || true
+    curl -sS --connect-timeout 8 --max-time 15 -o /dev/null \
+        -w '  gitee.com → HTTP %{http_code}\n' \
+        https://gitee.com/neilpang/acme.sh/raw/master/acme.sh 2>&1 | tail -n 1 || true
+    df -h /tmp /root 2>/dev/null | sed 's/^/  /' >&2
     warn '如果只是想用已有证书，重新运行向导并选「使用已有证书」——那条路不需要 acme.sh。'
-    warn '连通性测试：'
-    curl -sS --connect-timeout 8 --max-time 15 -o /dev/null         -w '  get.acme.sh → HTTP %{http_code}
-' https://get.acme.sh 2>&1 | tail -n 1 || true
-    curl -sS --connect-timeout 8 --max-time 15 -o /dev/null         -w '  codeload.github.com → HTTP %{http_code}
-'         https://codeload.github.com/acmesh-official/acme.sh/tar.gz/refs/heads/master 2>&1 | tail -n 1 || true
     return 1
 }
 
