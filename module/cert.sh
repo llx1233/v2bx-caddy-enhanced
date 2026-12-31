@@ -42,20 +42,52 @@ acme_fix_account_email() {
 }
 
 install_acme() {
-    local email_args=()
+    local tmp
     if acme_available; then
         acme_fix_account_email
         return 0
     fi
     info '安装 acme.sh（证书工具）...'
-    curl -fsSL --connect-timeout 15 --max-time 180 https://get.acme.sh -o /tmp/v2bx-acme-install.sh ||
-        { rm -f /tmp/v2bx-acme-install.sh; return 1; }
-    # 用域名拼一个账号邮箱；Let's Encrypt 不接受 example.com 这类占位地址
-    [ -n "$ACME_ACCOUNT_EMAIL" ] && email_args=(email="$ACME_ACCOUNT_EMAIL")
-    sh /tmp/v2bx-acme-install.sh ${email_args[@]+"${email_args[@]}"} >/dev/null 2>&1
-    rm -f /tmp/v2bx-acme-install.sh
-    acme_available || return 1
-    acme_fix_account_email
+    tmp=$(mktemp -d) || return 1
+    # 源 1：get.acme.sh 官方安装脚本
+    if curl -fsSL --connect-timeout 15 --max-time 180 https://get.acme.sh -o "$tmp/get.sh" 2>"$tmp/err1"; then
+        # 用域名拼一个账号邮箱；Let's Encrypt 不接受 example.com 这类占位地址
+        if sh "$tmp/get.sh" ${ACME_ACCOUNT_EMAIL:+email="$ACME_ACCOUNT_EMAIL"} >"$tmp/log1" 2>&1; then
+            rm -rf "$tmp"
+            acme_available || return 1
+            acme_fix_account_email
+            return 0
+        fi
+        warn 'get.acme.sh 的安装脚本执行失败，末尾输出：'
+        tail -n 5 "$tmp/log1" >&2 2>/dev/null || true
+    else
+        warn 'get.acme.sh 下载失败：'
+        tail -n 2 "$tmp/err1" >&2 2>/dev/null || true
+    fi
+    # 源 2：GitHub tarball（get.acme.sh 本质也是从 GitHub 拉，但走的域名不同，可能一个通一个不通）
+    info '改用 GitHub tarball 安装 acme.sh...'
+    if curl -fsSL --connect-timeout 15 --max-time 300 \
+            https://codeload.github.com/acmesh-official/acme.sh/tar.gz/refs/heads/master \
+            -o "$tmp/acme.tgz" 2>"$tmp/err2"; then
+        if tar -xzf "$tmp/acme.tgz" -C "$tmp" 2>/dev/null &&
+           ( cd "$tmp"/acme.sh-master &&
+             ./acme.sh --install --home "$ACME_HOME" \
+                 ${ACME_ACCOUNT_EMAIL:+--accountemail "$ACME_ACCOUNT_EMAIL"} ) >"$tmp/log2" 2>&1; then
+            rm -rf "$tmp"
+            acme_available || return 1
+            acme_fix_account_email
+            return 0
+        fi
+        warn 'tarball 安装失败，末尾输出：'
+        tail -n 5 "$tmp/log2" >&2 2>/dev/null || true
+    else
+        warn 'GitHub tarball 下载失败：'
+        tail -n 2 "$tmp/err2" >&2 2>/dev/null || true
+    fi
+    rm -rf "$tmp"
+    warn '两个安装源都不可用。常见原因：服务器到 get.acme.sh / github.com 的网络不通。'
+    warn '如果只是想用已有证书，重新运行向导并选「使用已有证书」——那条路不需要 acme.sh。'
+    return 1
 }
 
 # 证书和私钥都存在，且 30 天内不会过期
@@ -270,7 +302,6 @@ cert_install() {
     local domain=$1 base="$CERT_HOME/$1" choice provider name src_cert src_key listener
     mkdir -p "$base" "$STATE_DIR"
     ACME_ACCOUNT_EMAIL="admin@${domain#*.}"   # 签发机构的账号邮箱，用域名拼，避免占位地址被拒
-    install_acme || die '无法安装 acme.sh。请检查到 get.acme.sh 的网络，或手动安装 acme.sh 后重试。'
     write_reload_hook
 
     # 之前导入过外部证书（如宝塔签发的）：先从来源同步，面板续期后这里自动跟上
@@ -303,6 +334,7 @@ cert_install() {
         wiz_ask choice '请选择 [1-3]' 1
         case $choice in
             1)
+                install_acme || { warn 'acme.sh 安装失败，无法在线签发。可改用「使用已有证书」——那条路不需要 acme.sh。'; continue; }
                 wiz_ask provider 'DNS 服务商（ali/cloudflare/dnspod/godaddy/namecheap/…）' cloudflare
                 provider=${provider// /}
                 if [ -z "$(acme_dns_env_names "$provider")" ]; then
@@ -325,6 +357,7 @@ cert_install() {
                 CERT_PROVIDER=$provider
                 ;;
             2)
+                install_acme || { warn 'acme.sh 安装失败，无法在线签发。可改用「使用已有证书」——那条路不需要 acme.sh。'; continue; }
                 listener=$(port_listener 80)
                 if [ -n "$listener" ]; then
                     warn "本机 80 端口正被 $listener 占用，HTTP 验证会失败。请选 DNS 验证或使用已有证书。"
@@ -392,6 +425,12 @@ cert_install() {
             warn "acme.sh 没有保存 $CERT_PROVIDER 的凭据，自动续期会失败。"
             warn "    手动修复：编辑 $ACME_HOME/${domain}_ecc/${domain}.conf，确认 $first_env='…' 非空。"
         fi
+    fi
+
+    # 已有证书（choice 3）由签发方续期，本脚本不注册 acme.sh 续期
+    if [ "${choice:-}" = 3 ]; then
+        info '使用外部签发的证书，续期由签发方负责。'
+        return 0
     fi
 
     if ! acme --install-cert -d "$domain" --ecc \

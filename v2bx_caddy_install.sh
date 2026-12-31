@@ -182,10 +182,9 @@ while :; do
     esac
 done
 
-# 对外端口：面板后端默认 443（面板 Web 服务本来就监听 443），Caddy 默认 8443
+# 对外端口：TCP 模式下 V2bX 要直接监听，固定建议 8443（443 留给伪装站，80 留给证书验证）
 if [ "$TRANSPORT" = tcp ]; then
     DEFAULT_EXT=8443
-    [ -z "$L443" ] && [ "$BACKEND" = caddy ] && DEFAULT_EXT=443
 elif [ "$BACKEND" = caddy ]; then
     DEFAULT_EXT=8443
     [ -z "$L443" ] && DEFAULT_EXT=443
@@ -207,12 +206,16 @@ while :; do
             warn "443 已被 $L443 占用，请换一个端口（如 8443）。"; continue
         fi
     fi
-    # TCP 模式：V2bX 要自己绑这个端口，不能和 Web 服务（伪装站）冲突
+    # TCP 模式：V2bX 要自己绑这个端口；80/443 要留给证书验证和伪装站
     if [ "$TRANSPORT" = tcp ]; then
+        if [ "$EXT_PORT" = 80 ] || [ "$EXT_PORT" = 443 ]; then
+            warn 'TCP 模式下 V2bX 直接监听此端口，80/443 要留给证书验证和伪装站；请用空闲端口，例如 8443。'
+            continue
+        fi
         OWNER=$(port_listener "$EXT_PORT")
         case $OWNER in
             ''|V2bX) ;;
-            *) warn "$EXT_PORT 已被 $OWNER 占用（伪装站的 Web 服务需要它）。TCP 模式下 V2bX 直接监听此端口，请换一个，例如 8443。"; continue ;;
+            *) warn "$EXT_PORT 已被 $OWNER 占用。TCP 模式下 V2bX 直接监听此端口，请换一个空闲端口，例如 8443。"; continue ;;
         esac
     fi
     break
