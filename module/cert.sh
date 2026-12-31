@@ -52,14 +52,15 @@ install_acme() {
     # 源 1：get.acme.sh 官方安装脚本
     if curl -fsSL --connect-timeout 15 --max-time 180 https://get.acme.sh -o "$tmp/get.sh" 2>"$tmp/err1"; then
         # 用域名拼一个账号邮箱；Let's Encrypt 不接受 example.com 这类占位地址
-        if sh "$tmp/get.sh" ${ACME_ACCOUNT_EMAIL:+email="$ACME_ACCOUNT_EMAIL"} >"$tmp/log1" 2>&1; then
+        if sh "$tmp/get.sh" ${ACME_ACCOUNT_EMAIL:+email="$ACME_ACCOUNT_EMAIL"} >"$tmp/log1" 2>&1 &&
+           acme_available; then
             rm -rf "$tmp"
-            acme_available || return 1
             acme_fix_account_email
             return 0
         fi
-        warn 'get.acme.sh 的安装脚本执行失败，末尾输出：'
-        tail -n 5 "$tmp/log1" >&2 2>/dev/null || true
+        warn 'get.acme.sh 安装未成功，安装脚本末尾输出：'
+        tail -n 8 "$tmp/log1" >&2 2>/dev/null || true
+        tail -n 2 "$tmp/err1" >&2 2>/dev/null || true
     else
         warn 'get.acme.sh 下载失败：'
         tail -n 2 "$tmp/err1" >&2 2>/dev/null || true
@@ -87,6 +88,11 @@ install_acme() {
     rm -rf "$tmp"
     warn '两个安装源都不可用。常见原因：服务器到 get.acme.sh / github.com 的网络不通。'
     warn '如果只是想用已有证书，重新运行向导并选「使用已有证书」——那条路不需要 acme.sh。'
+    warn '连通性测试：'
+    curl -sS --connect-timeout 8 --max-time 15 -o /dev/null         -w '  get.acme.sh → HTTP %{http_code}
+' https://get.acme.sh 2>&1 | tail -n 1 || true
+    curl -sS --connect-timeout 8 --max-time 15 -o /dev/null         -w '  codeload.github.com → HTTP %{http_code}
+'         https://codeload.github.com/acmesh-official/acme.sh/tar.gz/refs/heads/master 2>&1 | tail -n 1 || true
     return 1
 }
 
